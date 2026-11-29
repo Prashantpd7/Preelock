@@ -126,3 +126,56 @@ it('a disabled dropdown does not open', async () => {
   await user.click(screen.getByRole('button', { name: 'Pick one' }));
   expect(screen.queryByRole('listbox')).toBeNull();
 });
+
+it('searchable dropdown filters options and selects a matching result', async () => {
+  const user = userEvent.setup();
+  const onChange = vi.fn();
+  render(
+    <Dropdown
+      value="a"
+      searchable
+      searchPlaceholder="Search apps..."
+      options={[
+        { value: 'a', label: 'Alpha' },
+        { value: 'b', label: 'Spotify' },
+        { value: 'c', label: 'Visual Studio Code' },
+      ]}
+      onChange={onChange}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: 'Alpha' }));
+  const search = screen.getByPlaceholderText('Search apps...');
+  expect(search).toHaveFocus();
+  await user.type(search, 'spot');
+  expect(
+    screen.getAllByRole('option').map((option) => option.textContent),
+  ).toEqual(['Spotify']);
+  await user.keyboard('{Enter}');
+  expect(onChange).toHaveBeenCalledWith('b');
+  expect(screen.queryByRole('listbox')).toBeNull();
+});
+
+it('searchable dropdown shows an empty state when nothing matches and clears query on close', async () => {
+  const user = userEvent.setup();
+  render(
+    <Dropdown
+      value="a"
+      searchable
+      searchPlaceholder="Search apps..."
+      options={[
+        { value: 'a', label: 'Alpha' },
+        { value: 'b', label: 'Spotify' },
+      ]}
+      onChange={() => {}}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: 'Alpha' }));
+  const search = screen.getByPlaceholderText('Search apps...');
+  await user.type(search, 'zzzz');
+  expect(screen.queryAllByRole('option')).toHaveLength(0);
+  expect(screen.getByText('No matching apps')).toBeInTheDocument();
+  await user.keyboard('{Escape}');
+  expect(screen.queryByRole('listbox')).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Alpha' }));
+  expect(screen.getAllByRole('option')).toHaveLength(2);
+});

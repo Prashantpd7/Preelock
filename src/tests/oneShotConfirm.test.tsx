@@ -57,8 +57,8 @@ describe('OneShotConfirmDialog', () => {
     fireEvent.change(screen.getByLabelText('Start at'), {
       target: { value: '2099-01-01T09:00' },
     });
-    // Start and end are both in 2099.
-    expect(screen.getAllByText(/2099/)).toHaveLength(2);
+    // Date trigger plus Start and End in Session overview all show 2099.
+    expect(screen.getAllByText(/2099/)).toHaveLength(3);
     expect(screen.queryByText('Pick a date and time')).not.toBeInTheDocument();
   });
 

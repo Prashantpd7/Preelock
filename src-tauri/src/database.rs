@@ -276,7 +276,13 @@ impl Database {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.map(|r| r.map_err(|e| e.to_string())).collect()
+        let all: Vec<crate::models::ScreenTimeBucket> = rows
+            .map(|r| r.map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(all
+            .into_iter()
+            .filter(|b| !(b.kind == "app" && crate::screen_time::is_non_app_system_id(&b.target)))
+            .collect())
     }
     pub fn record_screen_time(
         &mut self,
@@ -925,5 +931,56 @@ mod tests {
                 || err.contains("malformed")
                 || err.contains("file is not a database")
         );
+    }
+
+    #[test]
+    fn load_screen_time_usage_filters_non_app_system_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filter.sqlite");
+        let mut db = Database::open(&path).unwrap();
+        let day = 1_800_000_000_000i64;
+        db.record_screen_time(&[
+            crate::models::ScreenTimeBucket {
+                day_ms: day,
+                kind: "app".into(),
+                target: "com.apple.UserNotificationCenter".into(),
+                name: "UserNotificationCenter".into(),
+                ms: 15_000,
+            },
+            crate::models::ScreenTimeBucket {
+                day_ms: day,
+                kind: "app".into(),
+                target: "com.apple.Spotlight".into(),
+                name: "Spotlight".into(),
+                ms: 12_000,
+            },
+            crate::models::ScreenTimeBucket {
+                day_ms: day,
+                kind: "app".into(),
+                target: r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe".into(),
+                name: "SearchHost".into(),
+                ms: 10_000,
+            },
+            crate::models::ScreenTimeBucket {
+                day_ms: day,
+                kind: "app".into(),
+                target: "com.spotify.client".into(),
+                name: "Spotify".into(),
+                ms: 60_000,
+            },
+            crate::models::ScreenTimeBucket {
+                day_ms: day,
+                kind: "site".into(),
+                target: "github.com".into(),
+                name: "github.com".into(),
+                ms: 30_000,
+            },
+        ])
+        .unwrap();
+
+        let loaded = db.load_screen_time_usage().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.iter().any(|b| b.target == "com.spotify.client"));
+        assert!(loaded.iter().any(|b| b.target == "github.com"));
     }
 }

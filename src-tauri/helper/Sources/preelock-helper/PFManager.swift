@@ -36,6 +36,31 @@ public enum PFManager {
         "tiktok.com": ["tiktokcdn.com", "byteoversea.com", "ibyteimg.com", "m.tiktok.com", "vm.tiktok.com"]
     ]
 
+    /// Critical Chrome Web Store and search hosts whose live IPs must never be
+    /// collateral-blocked by PF when another domain shares an edge IP (unless
+    /// the user explicitly blocked that host itself).
+    private static let protectedHosts: [String] = [
+        "chromewebstore.google.com",
+        "chrome.google.com",
+        "clients2.google.com",
+        "clients2.googleusercontent.com",
+        "chromewebstore.googleapis.com",
+        "update.googleapis.com",
+        "accounts.google.com",
+        "www.gstatic.com",
+        "fonts.gstatic.com",
+        "fonts.googleapis.com",
+        "apis.google.com",
+        "lh3.googleusercontent.com",
+        "google.com",
+        "www.google.com",
+        "www.bing.com",
+        "duckduckgo.com",
+        "search.brave.com",
+        "perplexity.ai",
+        "www.perplexity.ai"
+    ]
+
     private static let lock = NSLock()
     private static var pfLoaded = false
     private static var accumulatedIPs = Set<String>()
@@ -100,10 +125,28 @@ public enum PFManager {
         }
 
         group.wait()
+
+        // Subtract any IP currently serving protected store/search hosts
+        // unless that host was explicitly requested to be blocked.
+        let requestedBare: Set<String> = Set(domains.compactMap { d in
+            let clean = d.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { return nil }
+            return clean.hasPrefix("www.") ? String(clean.dropFirst(4)) : clean
+        })
+        for pHost in protectedHosts {
+            let pBare = pHost.hasPrefix("www.") ? String(pHost.dropFirst(4)) : pHost
+            if requestedBare.contains(pHost) || requestedBare.contains(pBare) {
+                continue
+            }
+            for ip in resolveSystemHost(pHost) {
+                result.remove(ip)
+            }
+        }
+
         return (result, skippedCount)
     }
 
-    public static func resolveHost(_ host: String) -> [String] {
+    private static func resolveSystemHost(_ host: String) -> [String] {
         var hints = addrinfo(
             ai_flags: AI_ADDRCONFIG,
             ai_family: AF_UNSPEC,
@@ -139,6 +182,11 @@ public enum PFManager {
             }
             freeaddrinfo(first)
         }
+        return Array(out)
+    }
+
+    public static func resolveHost(_ host: String) -> [String] {
+        var out = Set(resolveSystemHost(host))
 
         // Always supplement with direct DNS resolution (system + Cloudflare + Google DNS)
         // so /etc/hosts entries or DoH/VPN resolvers cannot hide active edge PoP IPs.

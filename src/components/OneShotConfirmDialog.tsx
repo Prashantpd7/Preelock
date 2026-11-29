@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Modal } from './SettingsControls';
 import { SessionReview } from './SessionReview';
+import { DateTimePicker } from './DateTimePicker';
 import { oneShotFireAtMs } from '../services/one_shots';
 import type { FocusConfig } from '../types';
 
@@ -21,6 +22,7 @@ export function OneShotConfirmDialog({
   cameraPermission,
   platform,
   safariWarning,
+  onConnectBrowser,
   onCreate,
   onCancel,
 }: {
@@ -36,6 +38,7 @@ export function OneShotConfirmDialog({
   cameraPermission?: string;
   platform?: string;
   safariWarning?: boolean;
+  onConnectBrowser?: () => void;
   onCreate: (fields: { title: string; fire_at_ms: number }) => void;
   onCancel: () => void;
 }) {
@@ -84,15 +87,12 @@ export function OneShotConfirmDialog({
             placeholder="e.g. Evening deep work"
           />
         </label>
-        <label>
-          Start at
-          <input
-            type="datetime-local"
-            required
-            value={when}
-            onChange={(e) => setWhen(e.target.value)}
-          />
-        </label>
+        <DateTimePicker
+          label="Start at"
+          value={when}
+          disabled={busy}
+          onChange={setWhen}
+        />
         {focus && (
           <SessionReview
             focus={focus}
@@ -108,6 +108,7 @@ export function OneShotConfirmDialog({
             cameraPermission={cameraPermission}
             platform={platform}
             safariWarning={safariWarning}
+            onConnectBrowser={onConnectBrowser}
           />
         )}
         {problem && (

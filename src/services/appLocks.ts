@@ -88,6 +88,172 @@ export function validateAppLockForm(input: {
   return '';
 }
 
+/** Non-user OS overlays, lock/login screens, search hosts, notification
+ *  centers, and helper processes that must never appear in Screen Time. */
+const NOISE_SCREEN_TIME_IDS = new Set([
+  'com.apple.loginwindow',
+  'com.apple.spotlight',
+  'com.apple.notificationcenterui',
+  'com.apple.usernotificationcenter',
+  'com.apple.unmountassistantagent',
+  'com.apple.securityagent',
+  'com.apple.localauthentication.uiagent',
+  'com.apple.coreservices.uiagent',
+  'com.apple.controlcenter',
+  'com.apple.systemuiserver',
+  'com.apple.dock',
+  'com.apple.windowmanager',
+  'com.apple.siri',
+  'com.apple.siri.launcher',
+  'com.apple.screensaver.engine',
+  'com.apple.airplayuiagent',
+  'com.apple.wifi.wifiagent',
+  'com.apple.textinputmenuagent',
+  'com.apple.textinputswitcher',
+  'com.apple.accessibilityuiserver',
+  'com.apple.wallpaper.agent',
+  'com.apple.corelocationagent',
+  'com.apple.softwareupdatenotificationmanager',
+  'com.apple.keychain-circle-notification',
+  'com.apple.storeuid',
+  'com.apple.powerchime',
+  'com.apple.apps.launcher',
+  'com.apple.exposelauncher',
+]);
+
+const NOISE_WINDOWS_EXES = new Set([
+  'logonui.exe',
+  'lockapp.exe',
+  'winlogon.exe',
+  'consent.exe',
+  'credentialuibroker.exe',
+  'useroobebroker.exe',
+  'applicationframehost.exe',
+  'textinputhost.exe',
+  'windowsinternal.composableshell.experiences.textinput.inputapp.exe',
+  'shellexperiencehost.exe',
+  'shellhost.exe',
+  'startmenuexperiencehost.exe',
+  'searchhost.exe',
+  'searchapp.exe',
+  'searchui.exe',
+  'searchindexer.exe',
+  'minisearchhost.exe',
+  'runtimebroker.exe',
+  'sihost.exe',
+  'ctfmon.exe',
+  'dwm.exe',
+  'csrss.exe',
+  'conhost.exe',
+  'dllhost.exe',
+  'backgroundtaskhost.exe',
+  'pickerhost.exe',
+  'peopleexperiencehost.exe',
+  'screenclippinghost.exe',
+  'smartscreen.exe',
+  'wwahost.exe',
+  'widgets.exe',
+  'widgetservice.exe',
+  'webexperiencehost.exe',
+  'securityhealthsystray.exe',
+  'msedgewebview2.exe',
+]);
+
+const PROTECTED_APP_IDS = new Set([
+  'com.preelock.desktop',
+  'com.vystriq.desktop',
+  'com.apple.finder',
+  'com.apple.systempreferences',
+  'com.apple.activitymonitor',
+  'com.apple.terminal',
+  'com.googlecode.iterm2',
+  'dev.warp.warp-stable',
+  'com.apple.console',
+]);
+
+const PROTECTED_WINDOWS_EXES = new Set([
+  'preelock',
+  'preelock.exe',
+  'explorer.exe',
+  'taskmgr.exe',
+  'systemsettings.exe',
+]);
+
+const NOISE_STORE_PREFIXES = [
+  'store:microsoft.windows.shellexperiencehost_',
+  'store:microsoft.windows.startmenuexperiencehost_',
+  'store:microsoft.windows.search_',
+  'store:microsoft.lockapp_',
+  'store:microsoftwindows.client.',
+  'store:microsoft.windows.cloudexperiencehost_',
+  'store:microsoft.windows.contentdeliverymanager_',
+  'store:microsoft.windows.apprep.chxapp_',
+  'store:microsoft.windows.assignedaccesslockapp_',
+  'store:microsoft.windows.capturepicker_',
+  'store:microsoft.windows.oobenetwork',
+  'store:microsoft.windows.parentalcontrols_',
+  'store:microsoft.windows.peopleexperiencehost_',
+  'store:microsoft.windows.pinningconfirmationdialog_',
+  'store:microsoft.windows.sechealthui_',
+  'store:microsoft.windows.xgpuejectdialog_',
+  'store:microsoft.windows.callingshellapp_',
+  'store:microsoft.bioenrollment_',
+  'store:microsoft.creddialoghost_',
+  'store:microsoft.aad.brokerplugin_',
+  'store:microsoft.accountscontrol_',
+  'store:microsoft.asynctextservice_',
+  'store:microsoft.ecapp_',
+  'store:microsoft.win32webviewhost_',
+  'store:microsoft.xboxgamecallableui_',
+  'store:windows.immersivecontrolpanel_',
+  'store:windows.cbspreview_',
+  'store:ncsiuwpapp_',
+];
+
+/** True when a Screen Time app target is an OS overlay, lock/login screen,
+ *  search UI, notification center, or helper process rather than a real app. */
+export function isNoiseScreenTimeApp(target: string): boolean {
+  const lower = target.trim().toLowerCase();
+  if (!lower) return true;
+  if (NOISE_SCREEN_TIME_IDS.has(lower)) return true;
+  const norm = lower.replace(/\//g, '\\');
+  if (
+    norm.endsWith('.xpc') ||
+    norm.endsWith('.appex') ||
+    norm.includes('\\contents\\helpers\\') ||
+    norm.includes('\\contents\\frameworks\\') ||
+    norm.includes('\\contents\\plugins\\') ||
+    norm.includes('\\contents\\xpcservices\\') ||
+    norm.includes('\\windows\\systemapps\\') ||
+    norm.includes('\\windows\\immersivecontrolpanel\\')
+  ) {
+    return true;
+  }
+  if (
+    norm.startsWith('\\system\\library\\') &&
+    lower !== 'com.apple.finder' &&
+    !norm.endsWith('\\finder.app')
+  ) {
+    return true;
+  }
+  if (NOISE_STORE_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+    return true;
+  }
+  const leaf = norm.split('\\').pop() ?? norm;
+  return leaf.endsWith('.scr') || NOISE_WINDOWS_EXES.has(leaf);
+}
+
+/** True when an app cannot or should not appear in the App lock picker
+ *  (OS overlays plus protected system/recovery apps like Finder/Preelock). */
+export function isBlockableAppExcluded(target: string): boolean {
+  const lower = target.trim().toLowerCase();
+  if (!lower || isNoiseScreenTimeApp(lower)) return true;
+  if (PROTECTED_APP_IDS.has(lower)) return true;
+  const norm = lower.replace(/\//g, '\\');
+  const leaf = norm.split('\\').pop() ?? norm;
+  return PROTECTED_WINDOWS_EXES.has(leaf);
+}
+
 /** One recently-used app for the picker. */
 export interface RecentApp {
   target: string;
@@ -111,6 +277,52 @@ export function recentApps(buckets: ScreenTimeBucket[]): RecentApp[] {
       });
   }
   return [...grouped.values()].sort((a, b) => b.ms - a.ms);
+}
+
+/** All blockable apps for the App lock dropdown: installed laptop apps
+ *  merged with any recently-used apps (e.g. portable binaries), excluding
+ *  protected and OS-overlay targets, deduplicated, and sorted alphabetically. */
+export function blockableApps(
+  installed: { id: string; name: string }[],
+  buckets: ScreenTimeBucket[],
+): RecentApp[] {
+  const byKey = new Map<string, RecentApp>();
+  const keyOf = (id: string) =>
+    id
+      .trim()
+      .replace(/^\\\\\?\\/, '')
+      .replace(/\//g, '\\')
+      .toLowerCase();
+
+  for (const app of installed) {
+    if (isBlockableAppExcluded(app.id)) continue;
+    const key = keyOf(app.id);
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        target: app.id,
+        name: app.name || app.id,
+        ms: 0,
+      });
+    }
+  }
+  for (const app of recentApps(buckets)) {
+    if (isBlockableAppExcluded(app.target)) continue;
+    const key = keyOf(app.target);
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.ms += app.ms;
+    } else {
+      byKey.set(key, app);
+    }
+  }
+  return [...byKey.values()].sort((a, b) => {
+    const byName = a.name.localeCompare(b.name, undefined, {
+      sensitivity: 'base',
+    });
+    return byName !== 0
+      ? byName
+      : a.target.localeCompare(b.target, undefined, { sensitivity: 'base' });
+  });
 }
 
 /** Whether a site bucket's host counts toward a lock target: a plain

@@ -247,3 +247,64 @@ it('renders the App lock section with both options below the usage list', async 
   ).toBeInTheDocument();
   expect(api.execute).not.toHaveBeenCalled();
 });
+
+it('hides OS search, login, and notification-center noise from Screen Time list and totals', async () => {
+  const today = localDayStart(new Date());
+  window.location.hash = '#/screen-time';
+  useAppStore.setState({
+    data: {
+      ...structuredClone(emptySnapshot),
+      preferences: { ...emptySnapshot.preferences },
+      screen_time_usage: [
+        {
+          day_ms: today,
+          kind: 'app',
+          target: 'com.spotify.client',
+          name: 'Spotify',
+          ms: 30 * 60_000,
+        },
+        {
+          day_ms: today,
+          kind: 'app',
+          target: 'com.apple.Spotlight',
+          name: 'Spotlight',
+          ms: 15 * 60_000,
+        },
+        {
+          day_ms: today,
+          kind: 'app',
+          target: 'com.apple.UserNotificationCenter',
+          name: 'UserNotificationCenter',
+          ms: 10 * 60_000,
+        },
+        {
+          day_ms: today,
+          kind: 'app',
+          target: 'com.apple.loginwindow',
+          name: 'loginwindow',
+          ms: 20 * 60_000,
+        },
+        {
+          day_ms: today,
+          kind: 'app',
+          target:
+            'C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\SearchHost.exe',
+          name: 'SearchHost',
+          ms: 12 * 60_000,
+        },
+      ],
+    },
+    loading: false,
+    error: null,
+    busy: false,
+  });
+  render(<App />);
+  await screen.findByText('Apps and websites');
+  expect(screen.getByText('Spotify')).toBeInTheDocument();
+  expect(screen.queryByText('Spotlight')).not.toBeInTheDocument();
+  expect(screen.queryByText('UserNotificationCenter')).not.toBeInTheDocument();
+  expect(screen.queryByText('loginwindow')).not.toBeInTheDocument();
+  expect(screen.queryByText('SearchHost')).not.toBeInTheDocument();
+  // Daily total reflects only Spotify (30m), excluding the noise rows.
+  expect(screen.getAllByText('30m').length).toBeGreaterThanOrEqual(2);
+});

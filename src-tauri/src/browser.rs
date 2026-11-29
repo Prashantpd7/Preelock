@@ -119,7 +119,7 @@ fn blocked_host_from_request_url(req_url: &str) -> String {
 /// Extension behavior version the app shipped with. Bump together with
 /// EXTENSION_VERSION in browser-extension/worker.js whenever extension
 /// behavior changes, so a stale (never reloaded) copy can be spotted.
-pub const EXTENSION_VERSION: u32 = 14;
+pub const EXTENSION_VERSION: u32 = 15;
 pub const CONNECTION_TIMEOUT_MS: u64 = 65_000;
 #[derive(Clone, Debug, Serialize)]
 pub struct Policy {
@@ -455,6 +455,32 @@ pub struct BrowserStatus {
     /// Debug: the raw browser string reported by the client.
     pub raw_browser_debug: String,
 }
+fn legacy_allowlist_policy(mut policy: Policy, ext_v: u32) -> Policy {
+    if ext_v >= EXTENSION_VERSION || policy.mode != "allowlist" {
+        return policy;
+    }
+    let blocked_by_extra = |candidate: &str| {
+        let host = candidate.split('/').next().unwrap_or("");
+        let path = candidate
+            .split_once('/')
+            .map(|(_, p)| format!("/{p}"))
+            .unwrap_or_default();
+        policy
+            .extra_blocked
+            .iter()
+            .any(|rule| crate::focus::rule_matches(rule, host, &path))
+    };
+    for extra_rule in crate::focus::extension_store_hosts()
+        .into_iter()
+        .chain(crate::focus::legacy_search_allowlist_rules())
+    {
+        if !blocked_by_extra(&extra_rule) && !policy.domains.contains(&extra_rule) {
+            policy.domains.push(extra_rule);
+        }
+    }
+    policy
+}
+
 #[derive(Deserialize)]
 struct Heartbeat {
     #[serde(default)]
@@ -951,6 +977,7 @@ impl Bridge {
                     .policy
                     .clone()
                     .filter(|p| p.expires_at > clock::now() && p.applies_to(&resolved_browser))
+                    .map(|p| legacy_allowlist_policy(p, heartbeat.v))
                     .or_else(|| {
                         state.tracking_policy.clone().filter(|p| {
                             p.expires_at > clock::now() && p.applies_to(&resolved_browser)
@@ -2305,5 +2332,34 @@ mod tests {
         assert!(ok.contains("Content-Security-Policy: default-src 'none'"));
         assert!(ok.contains("www.instagram.com"));
         assert!(!ok.contains("<script>"));
+    }
+
+    #[test]
+    fn legacy_extensions_receive_safe_search_and_store_allowlist_entries() {
+        let c = FocusConfig {
+            website_blocking: WebsiteBlocking::Allowlist,
+            domains: vec!["github.com".into(), "whatsapp.com".into()],
+            ..Default::default()
+        };
+        let mut p = Policy::new("legacy-allow", &c, 60_000);
+        p.extra_blocked.push("duckduckgo.com".into());
+
+        // Current extension version receives the exact policy untouched.
+        let v15 = legacy_allowlist_policy(p.clone(), EXTENSION_VERSION);
+        assert_eq!(v15.domains, vec!["github.com", "whatsapp.com"]);
+
+        // Pre-v15 (e.g. Chrome Web Store 0.5.17 reporting v=14) receives
+        // safe search + store entries without bare google.com or extra_blocked.
+        let v14 = legacy_allowlist_policy(p, 14);
+        assert!(v14.domains.contains(&"github.com".to_string()));
+        assert!(v14.domains.contains(&"whatsapp.com".to_string()));
+        assert!(v14.domains.contains(&"www.google.com".to_string()));
+        assert!(v14
+            .domains
+            .contains(&"chromewebstore.google.com".to_string()));
+        assert!(v14.domains.contains(&"clients2.google.com".to_string()));
+        assert!(v14.domains.contains(&"perplexity.ai/search".to_string()));
+        assert!(!v14.domains.contains(&"google.com".to_string()));
+        assert!(!v14.domains.contains(&"duckduckgo.com".to_string()));
     }
 }

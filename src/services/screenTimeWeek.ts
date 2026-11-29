@@ -1,5 +1,6 @@
 import type { ScreenTimeBucket } from '../types';
 import { appCategory, type CategoryOverrides } from './appCategories';
+import { isNoiseScreenTimeApp } from './appLocks';
 
 // Pure week/day helpers for the Screen Time chart. The chart always shows
 // one full week, Sunday to Saturday, and the list below it always shows
@@ -85,6 +86,7 @@ export function dayCategoryTotals(
   for (const bucket of buckets) {
     if (bucket.day_ms !== dayMs) continue;
     if (kind !== 'all' && bucket.kind !== kind) continue;
+    if (bucket.kind === 'app' && isNoiseScreenTimeApp(bucket.target)) continue;
     const category = appCategory(
       bucket.kind,
       bucket.target,

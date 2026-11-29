@@ -58,11 +58,16 @@ export function ActiveSessionBanner() {
   const deadlineMs = session?.deadline_ms ?? null;
   useEffect(() => {
     if (!sessionId) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 250);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [sessionId]);
+  useEffect(() => {
+    if (!sessionId) return;
     const immediate = window.setTimeout(() => setNowMs(Date.now()), 0);
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => {
       window.clearTimeout(immediate);
-      window.clearInterval(timer);
     };
   }, [sessionId, deadlineMs]);
   const graceRemainingSecs =

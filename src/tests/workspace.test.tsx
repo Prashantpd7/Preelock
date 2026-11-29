@@ -355,7 +355,7 @@ it('reports persistence errors without inventing success', async () => {
   expect(useAppStore.getState().data.tasks).toHaveLength(0);
 });
 
-it('allows website blocking without extension and requires connection on YouTube blocking', async () => {
+it('allows website blocking without extension and offers inline connect on YouTube blocking and session review', async () => {
   const setup = await api.focusSetup();
   vi.mocked(api.focusSetup).mockResolvedValue({
     ...setup,
@@ -379,9 +379,31 @@ it('allows website blocking without extension and requires connection on YouTube
   // Website blocking alone works without browser extension row
   expect(screen.queryByText('Browser extension')).not.toBeInTheDocument();
 
-  // Clicking YouTube blocking opens connection modal for the selected browser (Comet)
+  // Clicking YouTube blocking checks it without auto-opening the connection modal,
+  // shows the inline connect prompt + button, and keeps sub-features hidden until connected.
   const ytCheckbox = screen.getByRole('checkbox', { name: 'YouTube blocking' });
   await user.click(ytCheckbox);
+  expect(ytCheckbox).toBeChecked();
+  expect(
+    screen.queryByRole('heading', {
+      name: 'Connect Comet to use YouTube blocking',
+    }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByText('Connect browser to use YouTube blocking feature.'),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole('checkbox', { name: 'Block these channels' }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('checkbox', { name: 'Block all entertainment content' }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('checkbox', { name: 'Allow Watch Later playlist only' }),
+  ).not.toBeInTheDocument();
+
+  // Clicking Connect opens the YouTube connection modal for Comet
+  await user.click(screen.getByRole('button', { name: 'Connect' }));
   expect(
     await screen.findByRole('heading', {
       name: 'Connect Comet to use YouTube blocking',
@@ -391,14 +413,62 @@ it('allows website blocking without extension and requires connection on YouTube
     screen.getByRole('button', { name: 'Add to Comet' }),
   ).toBeInTheDocument();
 
-  // If user cancels/crosses the modal, YouTube blocking is unchecked
+  // Canceling without connecting closes the modal and unchecks YouTube blocking
   await user.click(screen.getByRole('button', { name: 'Cancel' }));
   expect(ytCheckbox).not.toBeChecked();
 
-  // User can continue with normal website blocking
+  // Re-checking without connecting and moving further automatically unchecks YouTube blocking
+  await user.click(ytCheckbox);
+  expect(ytCheckbox).toBeChecked();
   await user.click(screen.getByRole('button', { name: 'Continue' }));
   expect(
     await screen.findByRole('heading', { name: 'Ready to focus?' }),
+  ).toBeInTheDocument();
+
+  // Going back confirms YouTube blocking was unchecked and can be checked again
+  await user.click(screen.getByRole('button', { name: 'Back' }));
+  const ytBackCheckbox = screen.getByRole('checkbox', {
+    name: 'YouTube blocking',
+  });
+  expect(ytBackCheckbox).not.toBeChecked();
+  await user.click(ytBackCheckbox);
+  expect(
+    screen.getByText('Connect browser to use YouTube blocking feature.'),
+  ).toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  expect(
+    await screen.findByRole('heading', { name: 'Ready to focus?' }),
+  ).toBeInTheDocument();
+
+  // Clicking Create session opens Review your session directly (no auto connect popup)
+  await user.click(screen.getByRole('button', { name: 'Create session' }));
+  expect(
+    await screen.findByRole('heading', { name: 'Review your session' }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole('heading', {
+      name: 'Connect Comet for a better experience',
+    }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByText('Connect browser with extension for a better experience.'),
+  ).toBeInTheDocument();
+
+  // Clicking Connect on Review your session opens the browser connect modal
+  await user.click(screen.getByRole('button', { name: 'Connect' }));
+  expect(
+    await screen.findByRole('heading', {
+      name: 'Connect Comet for a better experience',
+    }),
+  ).toBeInTheDocument();
+
+  // Closing the connect modal returns to Review your session
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(
+    await screen.findByRole('heading', { name: 'Review your session' }),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole('button', { name: 'Start session' }),
   ).toBeInTheDocument();
 });
 it('keeps the removed sidebar section empty', async () => {

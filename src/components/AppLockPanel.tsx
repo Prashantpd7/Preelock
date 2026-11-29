@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../state/store';
+import { api } from '../services/api';
 import { Dropdown } from './Dropdown';
 import { NumberInput } from './NumberInput';
 import { RowIcon } from './AppIcon';
@@ -19,9 +20,9 @@ import {
   TIMED_MAX_MINUTES,
   TIMED_PRESETS,
   appLockStatus,
+  blockableApps,
   formatAppLockMinutes,
   normalizeAppLockDomain,
-  recentApps,
   validateAppLockForm,
 } from '../services/appLocks';
 import type {
@@ -143,6 +144,25 @@ function AppLockPanelBody({
   execute: Execute;
 }) {
   const [mode, setMode] = useState<LockMode | null>(null);
+  const [installedApps, setInstalledApps] = useState<
+    { id: string; name: string }[]
+  >([]);
+
+  useEffect(() => {
+    if (kind !== 'app') return;
+    let active = true;
+    const load = api.installedApplications?.();
+    if (!load) return;
+    load
+      .then((list) => {
+        if (active && Array.isArray(list)) setInstalledApps(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [kind, mode]);
+
   return (
     <div className="screen-time-lock-panel">
       <div
@@ -174,6 +194,7 @@ function AppLockPanelBody({
           key={mode}
           kind={kind}
           mode={mode}
+          installedApps={installedApps}
           buckets={buckets}
           busy={busy}
           execute={execute}
@@ -197,6 +218,7 @@ function AppLockPanelBody({
 function AppLockForm({
   kind,
   mode,
+  installedApps,
   buckets,
   busy,
   execute,
@@ -204,12 +226,13 @@ function AppLockForm({
 }: {
   kind: 'app' | 'site';
   mode: LockMode;
+  installedApps: { id: string; name: string }[];
   buckets: ScreenTimeBucket[];
   busy: boolean;
   execute: Execute;
   onDone: () => void;
 }) {
-  const apps = recentApps(buckets);
+  const apps = blockableApps(installedApps, buckets);
   const [appTarget, setAppTarget] = useState('');
   const [siteInput, setSiteInput] = useState('');
   // Text state (not a number) so typed leading zeros can be stripped
@@ -219,7 +242,7 @@ function AppLockForm({
   );
   const [problem, setProblem] = useState('');
 
-  // The picker defaults to the most-used app until the user picks one.
+  // The picker defaults to the first app alphabetically until the user picks one.
   const effectiveAppTarget = appTarget || apps[0]?.target || '';
   const selectedApp = apps.find((app) => app.target === effectiveAppTarget);
   const presets = mode === 'timed' ? TIMED_PRESETS : LIMIT_PRESETS;
@@ -275,6 +298,8 @@ function AppLockForm({
               )}
               <Dropdown
                 value={effectiveAppTarget}
+                searchable
+                searchPlaceholder="Search apps..."
                 onChange={(value) => {
                   setAppTarget(value);
                   setProblem('');
@@ -287,9 +312,7 @@ function AppLockForm({
             </span>
           </div>
         ) : (
-          <p className="muted small">
-            No recently used apps yet — they appear here as you use apps.
-          </p>
+          <p className="muted small">No installed apps detected yet.</p>
         )
       ) : (
         <>

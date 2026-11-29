@@ -29,6 +29,7 @@ fn main() {
             "execute",
             "capabilities",
             "focus_setup",
+            "installed_applications",
             "open_setup",
             "request_camera",
             "reset_browser_pairing",

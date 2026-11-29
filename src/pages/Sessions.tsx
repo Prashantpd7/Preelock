@@ -75,7 +75,9 @@ export function Sessions() {
   const [ytBlockEntertainment, setYtBlockEntertainment] = useState(false);
   const [ytWatchLater, setYtWatchLater] = useState(false);
   const [ytConnectModalOpen, setYtConnectModalOpen] = useState(false);
-  const [skipConnectPrompt, setSkipConnectPrompt] = useState(false);
+  const [connectReturnTarget, setConnectReturnTarget] = useState<
+    'session' | 'schedule' | 'oneshot' | null
+  >(null);
   const [problem, setProblem] = useState('');
   // Confirmation popup: "Start session" creates the session and starts
   // it immediately; "Cancel" discards the wizard state — nothing is
@@ -143,8 +145,9 @@ export function Sessions() {
     setMaxStep(0);
     setCreating(false);
     setConfirmOpen(false);
+    setYtConnectModalOpen(false);
     setPreSessionConnectModalOpen(false);
-    setSkipConnectPrompt(false);
+    setConnectReturnTarget(null);
     setScheduleConfirmOpen(false);
     setOneShotConfirmOpen(false);
     setWizardMode('start');
@@ -195,22 +198,18 @@ export function Sessions() {
     }
   }
 
-  async function handleAttemptStart(skipConnectCheck = false) {
-    // If the browser selected in "Which apps will you use?" is not connected,
-    // prompt the user to connect it for a better experience just before starting.
-    // skipConnectCheck bypasses this when the user already chose Skip/Connect
-    // in the popup — the state value can be stale in that handler's closure.
-    if (
-      targetBrowserId &&
-      !isSafariId(targetBrowserId) &&
-      !isTargetConnected &&
-      !skipConnectPrompt &&
-      !skipConnectCheck
-    ) {
-      setConfirmOpen(false);
-      setPreSessionConnectModalOpen(true);
-      return;
-    }
+  function openPreSessionConnect(target: 'session' | 'schedule' | 'oneshot') {
+    setConnectReturnTarget(target);
+    if (target === 'session') setConfirmOpen(false);
+    setPreSessionConnectModalOpen(true);
+  }
+  function closePreSessionConnect() {
+    setPreSessionConnectModalOpen(false);
+    if (connectReturnTarget === 'session') setConfirmOpen(true);
+    setConnectReturnTarget(null);
+  }
+
+  async function handleAttemptStart() {
     if (desktop && typeof api.isPrivilegedHelperInstalled === 'function') {
       try {
         const helperInstalled = await api.isPrivilegedHelperInstalled();
@@ -223,8 +222,8 @@ export function Sessions() {
         console.warn('Helper check failed:', e);
       }
     }
-    // All pre-start checks passed — show the review once, at the end.
-    // Starting itself happens from the review's Start button.
+    // Show the review popup directly without interrupting with an automatic
+    // browser-connect modal; the user can still connect optionally from the review.
     setConfirmOpen(true);
   }
   // Schedule / one-shot mode: the wizard's FocusConfig is the snapshot,
@@ -406,28 +405,42 @@ export function Sessions() {
     (workApps.some(isSafariId) &&
       !workApps.some((id) => isSupportedBrowser(id) && !isSafariId(id)));
   const effectiveYtEnabled = isSafariSelected ? false : ytEnabled;
-  const activeYtBlockChannels = effectiveYtEnabled && ytBlockChannels;
-  const activeYtEntertainment = effectiveYtEnabled && ytBlockEntertainment;
-  const activeYtWatchLater = effectiveYtEnabled && ytWatchLater;
-  const needsBrowser =
-    websiteEnabled || effectiveYtEnabled || !focus.general_internet;
-  const browserId =
-    focus.browser_app ||
-    (needsBrowser ? targetBrowserId || preferredBrowserId : '');
   const isTargetConnected = targetBrowserId
     ? isBrowserConnected(targetBrowserId, setup)
     : false;
+  const ytReady = effectiveYtEnabled && isTargetConnected;
+  const activeYtBlockChannels = ytReady && ytBlockChannels;
+  const activeYtEntertainment = ytReady && ytBlockEntertainment;
+  const activeYtWatchLater = ytReady && ytWatchLater;
+  const needsBrowser = websiteEnabled || ytReady || !focus.general_internet;
+  const selectedWorkBrowser = browsers.some((b) =>
+    workApps.some(
+      (id) =>
+        sameBrowser(b.id, id) ||
+        getCanonicalBrowserKey(b.id) === getCanonicalBrowserKey(id),
+    ),
+  );
+  const browserId =
+    focus.browser_app ||
+    (needsBrowser ? targetBrowserId || preferredBrowserId : '');
+  const displayBrowserId =
+    browserId || (selectedWorkBrowser ? targetBrowserId : '');
   // "Connected" counts only when the paired extension reports that it
   // lives in the browser picked above. Safari has no extension.
-  const browserConnected =
-    !isSafariId(browserId) &&
-    ((setup?.connected_browsers?.some(
-      (c) => !browserId || sameBrowser(browserId, c),
-    ) ??
+  const isChosenBrowserConnected = (id: string) =>
+    !isSafariId(id) &&
+    ((setup?.connected_browsers?.some((c) => !id || sameBrowser(id, c)) ??
       false) ||
       (!!setup?.browser.connected &&
         !!setup?.browser.client_browser &&
-        (!browserId || sameBrowser(browserId, setup.browser.client_browser))));
+        (!id || sameBrowser(id, setup.browser.client_browser))));
+  const browserConnected = isChosenBrowserConnected(browserId);
+  const displayBrowserConnected = isChosenBrowserConnected(displayBrowserId);
+  const canOfferBrowserConnect =
+    (needsBrowser || selectedWorkBrowser) &&
+    !!targetBrowserId &&
+    !isSafariId(targetBrowserId) &&
+    !isTargetConnected;
   const effectiveBlockMode =
     activeYtWatchLater && blockMode === 'none' ? 'blocklist' : blockMode;
   const computedDomains = (() => {
@@ -580,6 +593,9 @@ export function Sessions() {
               className="secondary"
               onClick={() => {
                 setProblem('');
+                if (step === 1 && ytEnabled && !isTargetConnected) {
+                  setYtEnabled(false);
+                }
                 if (step === 0) {
                   setCreating(false);
                   setMaxStep(0);
@@ -629,8 +645,10 @@ export function Sessions() {
                 setProblem(`Invalid website: ${badEntry}`);
                 return;
               }
-              if (
-                effectiveYtEnabled &&
+              if (effectiveYtEnabled && !isTargetConnected) {
+                setYtEnabled(false);
+              } else if (
+                ytReady &&
                 !ytBlockChannels &&
                 !ytBlockEntertainment &&
                 !ytWatchLater
@@ -659,7 +677,6 @@ export function Sessions() {
               const issue = setupProblem(selected, setup, step === 2);
               if (issue) {
                 setProblem(issue);
-                if (issue.includes('extension')) setYtConnectModalOpen(true);
                 return;
               }
               if (step === 1) {
@@ -691,6 +708,14 @@ export function Sessions() {
                   disabled={i > maxStep}
                   onClick={() => {
                     setProblem('');
+                    if (
+                      step === 1 &&
+                      i !== 1 &&
+                      ytEnabled &&
+                      !isTargetConnected
+                    ) {
+                      setYtEnabled(false);
+                    }
                     setStep(i);
                   }}
                   aria-current={step === i ? 'step' : undefined}
@@ -1033,46 +1058,56 @@ export function Sessions() {
                     )}
                   </div>
                   <div className="blocking-section">
-                    <label
-                      className={`blocking-option${isSafariSelected ? ' disabled-option' : ''}`}
-                      style={
-                        isSafariSelected
-                          ? { opacity: 0.5, cursor: 'not-allowed' }
-                          : undefined
-                      }
-                      onClick={(e) => {
-                        if (isSafariSelected) {
-                          e.preventDefault();
-                          setSafariYtWarn(
-                            'YouTube blocking is not available on Safari yet.',
-                          );
+                    <div className="yt-blocking-header">
+                      <label
+                        className={`blocking-option${isSafariSelected ? ' disabled-option' : ''}`}
+                        style={
+                          isSafariSelected
+                            ? { opacity: 0.5, cursor: 'not-allowed' }
+                            : undefined
                         }
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={effectiveYtEnabled}
-                        disabled={isSafariSelected}
-                        style={{
-                          pointerEvents: isSafariSelected ? 'none' : undefined,
-                        }}
-                        onChange={(e) => {
+                        onClick={(e) => {
                           if (isSafariSelected) {
-                            return;
-                          }
-                          if (!e.target.checked) {
-                            setYtEnabled(false);
-                            return;
-                          }
-                          if (isTargetConnected) {
-                            setYtEnabled(true);
-                          } else {
-                            setYtConnectModalOpen(true);
+                            e.preventDefault();
+                            setSafariYtWarn(
+                              'YouTube blocking is not available on Safari yet.',
+                            );
                           }
                         }}
-                      />
-                      <strong>YouTube blocking</strong>
-                    </label>
+                      >
+                        <input
+                          type="checkbox"
+                          checked={effectiveYtEnabled}
+                          disabled={isSafariSelected}
+                          style={{
+                            pointerEvents: isSafariSelected
+                              ? 'none'
+                              : undefined,
+                          }}
+                          onChange={(e) => {
+                            if (isSafariSelected) {
+                              return;
+                            }
+                            setYtEnabled(e.target.checked);
+                          }}
+                        />
+                        <strong>YouTube blocking</strong>
+                      </label>
+                      {effectiveYtEnabled && !isTargetConnected && (
+                        <div className="yt-connect-inline">
+                          <span className="small muted">
+                            Connect browser to use YouTube blocking feature.
+                          </span>
+                          <button
+                            type="button"
+                            className="yt-connect-btn"
+                            onClick={() => setYtConnectModalOpen(true)}
+                          >
+                            Connect
+                          </button>
+                        </div>
+                      )}
+                    </div>
                     {safariYtWarn && (
                       <p
                         className="small"
@@ -1085,7 +1120,7 @@ export function Sessions() {
                         {safariYtWarn}
                       </p>
                     )}
-                    {effectiveYtEnabled && (
+                    {ytReady && (
                       <div className="blocking-suboptions">
                         <label className="blocking-option">
                           <input
@@ -1420,12 +1455,18 @@ export function Sessions() {
           focus={selected}
           appNames={Object.fromEntries(knownNames)}
           browserName={
-            browsers.find((b) => sameBrowser(b.id, browserId))?.name ?? ''
+            browsers.find((b) => sameBrowser(b.id, displayBrowserId))?.name ??
+            ''
           }
-          browserConnected={browserConnected}
+          browserConnected={displayBrowserConnected}
           cameraPermission={setup?.camera_permission}
           platform={setup?.platform}
           safariWarning={false}
+          onConnectBrowser={
+            canOfferBrowserConnect
+              ? () => openPreSessionConnect('session')
+              : undefined
+          }
           onStart={() => void confirmStartSession()}
           onCancel={() => setConfirmOpen(false)}
         />
@@ -1434,11 +1475,7 @@ export function Sessions() {
         <Modal
           title={`Connect ${targetBrowserName} to use YouTube blocking`}
           onClose={() => {
-            if (isTargetConnected) {
-              setYtEnabled(true);
-            } else {
-              setYtEnabled(false);
-            }
+            if (!isTargetConnected) setYtEnabled(false);
             setYtConnectModalOpen(false);
           }}
         >
@@ -1492,12 +1529,18 @@ export function Sessions() {
           focus={selected}
           appNames={Object.fromEntries(knownNames)}
           browserName={
-            browsers.find((b) => sameBrowser(b.id, browserId))?.name ?? ''
+            browsers.find((b) => sameBrowser(b.id, displayBrowserId))?.name ??
+            ''
           }
-          browserConnected={browserConnected}
+          browserConnected={displayBrowserConnected}
           cameraPermission={setup?.camera_permission}
           platform={setup?.platform}
           safariWarning={false}
+          onConnectBrowser={
+            canOfferBrowserConnect
+              ? () => openPreSessionConnect('schedule')
+              : undefined
+          }
           onCreate={(fields) => void confirmCreateSchedule(fields)}
           onCancel={() => setScheduleConfirmOpen(false)}
         />
@@ -1511,12 +1554,18 @@ export function Sessions() {
           focus={selected}
           appNames={Object.fromEntries(knownNames)}
           browserName={
-            browsers.find((b) => sameBrowser(b.id, browserId))?.name ?? ''
+            browsers.find((b) => sameBrowser(b.id, displayBrowserId))?.name ??
+            ''
           }
-          browserConnected={browserConnected}
+          browserConnected={displayBrowserConnected}
           cameraPermission={setup?.camera_permission}
           platform={setup?.platform}
           safariWarning={false}
+          onConnectBrowser={
+            canOfferBrowserConnect
+              ? () => openPreSessionConnect('oneshot')
+              : undefined
+          }
           onCreate={(fields) => void confirmCreateOneShot(fields)}
           onCancel={() => setOneShotConfirmOpen(false)}
         />
@@ -1524,12 +1573,7 @@ export function Sessions() {
       {preSessionConnectModalOpen && (
         <Modal
           title={`Connect ${targetBrowserName} for a better experience`}
-          hideClose
-          onClose={() => {
-            setPreSessionConnectModalOpen(false);
-            setSkipConnectPrompt(true);
-            void handleAttemptStart(true);
-          }}
+          onClose={closePreSessionConnect}
         >
           <div className="dialog-stack">
             <BrowserSetup
@@ -1540,36 +1584,20 @@ export function Sessions() {
               browserId={targetBrowserId}
               singleBrowserId={targetBrowserId}
             />
-            <div
-              className="row controls"
-              style={{
-                justifyContent: 'space-between',
-                gap: '0.75rem',
-                marginTop: '1rem',
-              }}
-            >
-              <button
-                type="button"
-                className="secondary"
-                onClick={() => {
-                  setPreSessionConnectModalOpen(false);
-                  setSkipConnectPrompt(true);
-                  void handleAttemptStart(true);
-                }}
-              >
-                Skip
-              </button>
-              <button
-                type="button"
-                disabled={!isTargetConnected}
-                onClick={() => {
-                  setPreSessionConnectModalOpen(false);
-                  setSkipConnectPrompt(true);
-                  void handleAttemptStart(true);
-                }}
-              >
-                Connect
-              </button>
+            <div style={{ marginTop: '1rem', textAlign: 'right' }}>
+              {isTargetConnected ? (
+                <button type="button" onClick={closePreSessionConnect}>
+                  Done
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={closePreSessionConnect}
+                >
+                  Cancel
+                </button>
+              )}
             </div>
           </div>
         </Modal>

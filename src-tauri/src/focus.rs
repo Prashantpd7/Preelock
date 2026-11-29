@@ -487,6 +487,30 @@ pub fn protected(id: &str) -> bool {
         "com.apple.securityagent",
         "com.apple.systemuiserver",
         "com.apple.controlcenter",
+        "com.apple.spotlight",
+        "com.apple.notificationcenterui",
+        "com.apple.usernotificationcenter",
+        "com.apple.unmountassistantagent",
+        "com.apple.dock",
+        "com.apple.windowmanager",
+        "com.apple.coreservices.uiagent",
+        "com.apple.localauthentication.uiagent",
+        "com.apple.screensaver.engine",
+        "com.apple.siri",
+        "com.apple.siri.launcher",
+        "com.apple.apps.launcher",
+        "com.apple.exposelauncher",
+        "com.apple.airplayuiagent",
+        "com.apple.wifi.wifiagent",
+        "com.apple.textinputmenuagent",
+        "com.apple.textinputswitcher",
+        "com.apple.softwareupdatenotificationmanager",
+        "com.apple.keychain-circle-notification",
+        "com.apple.accessibilityuiserver",
+        "com.apple.wallpaper.agent",
+        "com.apple.corelocationagent",
+        "com.apple.storeuid",
+        "com.apple.powerchime",
     ]
     .contains(&id.as_str())
         || [
@@ -503,9 +527,38 @@ pub fn protected(id: &str) -> bool {
             "applicationframehost.exe",
             "consent.exe",
             "logonui.exe",
+            "lockapp.exe",
+            "winlogon.exe",
+            "credentialuibroker.exe",
+            "useroobebroker.exe",
+            "searchhost.exe",
+            "searchapp.exe",
+            "searchui.exe",
+            "searchindexer.exe",
+            "minisearchhost.exe",
+            "shellexperiencehost.exe",
+            "shellhost.exe",
+            "startmenuexperiencehost.exe",
+            "textinputhost.exe",
+            "windowsinternal.composableshell.experiences.textinput.inputapp.exe",
+            "runtimebroker.exe",
+            "sihost.exe",
+            "ctfmon.exe",
+            "dwm.exe",
+            "pickerhost.exe",
+            "peopleexperiencehost.exe",
+            "screenclippinghost.exe",
+            "smartscreen.exe",
+            "wwahost.exe",
+            "widgets.exe",
+            "widgetservice.exe",
+            "webexperiencehost.exe",
+            "msedgewebview2.exe",
+            "backgroundtaskhost.exe",
             "securityhealthsystray.exe",
         ]
         .contains(&leaf)
+        || crate::screen_time::is_non_app_system_id(&id)
 }
 pub fn supported_browser(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
@@ -571,6 +624,278 @@ pub const ADULT_DOMAINS: &[&str] = &[
     "cam4.com",
     "onlyfans.com",
 ];
+/// The regional Google hosts a browser's address bar can search from. Same
+/// site, different country: Chrome, Edge, Safari and Comet each use one of
+/// these depending on the user's region, so a session that lets the user
+/// search has to let all of them.
+const GOOGLE_SEARCH_HOSTS: &[&str] = &[
+    "google.com",
+    "google.co.in",
+    "google.co.uk",
+    "google.de",
+    "google.fr",
+    "google.ca",
+    "google.com.au",
+    "google.co.jp",
+    "google.co.kr",
+    "google.com.br",
+    "google.com.mx",
+    "google.com.tr",
+    "google.com.sg",
+    "google.com.my",
+    "google.com.pk",
+    "google.com.bd",
+    "google.co.za",
+    "google.co.nz",
+    "google.ie",
+    "google.es",
+    "google.it",
+    "google.nl",
+    "google.pl",
+    "google.se",
+    "google.no",
+    "google.fi",
+    "google.dk",
+    "google.in",
+];
+/// One search engine: its host (canonical, `www.`-less) and the URL routes
+/// that are search. The root path is the engine's own search box and is
+/// always part of the surface, so it is never listed here.
+///
+/// Mirrored exactly by `SEARCH_SURFACES` in browser-extension/rules.js —
+/// keep the two in sync.
+struct SearchEngine {
+    host: &'static str,
+    routes: &'static [&'static str],
+}
+const DUCKDUCKGO_ROUTES: &[&str] = &["/html", "/lite", "/search"];
+const SEARCH_ENGINES: &[SearchEngine] = &[
+    SearchEngine {
+        host: "bing.com",
+        routes: &["/search"],
+    },
+    SearchEngine {
+        host: "duckduckgo.com",
+        routes: DUCKDUCKGO_ROUTES,
+    },
+    // DuckDuckGo's no-JS endpoints live on their own hosts.
+    SearchEngine {
+        host: "html.duckduckgo.com",
+        routes: DUCKDUCKGO_ROUTES,
+    },
+    SearchEngine {
+        host: "lite.duckduckgo.com",
+        routes: DUCKDUCKGO_ROUTES,
+    },
+    // Brave's own engine: the address-bar default in Brave itself.
+    SearchEngine {
+        host: "search.brave.com",
+        routes: &["/search", "/images", "/news", "/videos"],
+    },
+    SearchEngine {
+        host: "ecosia.org",
+        routes: &["/search"],
+    },
+    SearchEngine {
+        host: "startpage.com",
+        routes: &["/sp/search", "/sp/result"],
+    },
+    SearchEngine {
+        host: "mojeek.com",
+        routes: &["/search"],
+    },
+    SearchEngine {
+        host: "qwant.com",
+        routes: &["/search"],
+    },
+    // Perplexity is Comet's new-tab page and its address-bar engine, so a
+    // Comet user's search box lives here. Only the box and `/search` count
+    // as a search surface; the rest of the site (library, threads, account)
+    // stays subject to the session like any other website.
+    SearchEngine {
+        host: "perplexity.ai",
+        routes: &["/search"],
+    },
+];
+/// The search routes for a canonical engine host, or None when the host is
+/// not a search engine. The root path (the engine's own box) is always part
+/// of the surface and is not listed here.
+fn search_routes(host: &str) -> Option<&'static [&'static str]> {
+    if GOOGLE_SEARCH_HOSTS.contains(&host) {
+        return Some(&["/search", "/webhp"]);
+    }
+    SEARCH_ENGINES
+        .iter()
+        .find(|engine| engine.host == host)
+        .map(|engine| engine.routes)
+}
+/// True when `domain` is a search engine's own host — the canonical form or
+/// its `www.` form, never another subdomain (`mail.google.com` is Gmail,
+/// not the search box). Host-level on purpose: the engine, the DNS policy
+/// and the tab redirect only ever see a hostname, so this is what stays
+/// reachable there. Where a path is visible (the extension, the AppleScript
+/// tab sweep) use `is_search_surface`, which the extension mirrors exactly.
+///
+/// This generalizes the long-standing google.com carve-out: a session that
+/// allows only github.com must still let the user search for "github" from
+/// the address bar. What still wins over it: offline ("no internet")
+/// sessions, the adult overlay, an exhausted allowance and a site lock, a
+/// `search:` keyword block on the results page, and blocklist mode — where
+/// a search engine the session blocks stays blocked.
+pub fn is_search_engine_domain(domain: &str) -> bool {
+    let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    search_routes(host).is_some()
+}
+/// True when `host` + `path` is a search engine's box or one of its results
+/// routes: the reachable part of a search engine while a session restricts
+/// browsing to an allowlist. Anything else on that host (Google Docs, Drive,
+/// Gmail, a Perplexity library page) is not a search surface.
+pub fn is_search_surface(host: &str, path: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let bare = host.strip_prefix("www.").unwrap_or(&host);
+    let Some(routes) = search_routes(bare) else {
+        return false;
+    };
+    let path = if path.is_empty() { "/" } else { path };
+    let path = path.to_ascii_lowercase();
+    if path == "/" {
+        return true;
+    }
+    routes
+        .iter()
+        .any(|route| path == *route || path.starts_with(&format!("{route}/")))
+}
+/// The search-engine hosts a policy must let through: every canonical host
+/// plus its `www.` form, in a stable order. Used for the native DNS
+/// allowlist so a search actually resolves during an allowlist session.
+pub fn search_engine_hosts() -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for host in GOOGLE_SEARCH_HOSTS {
+        hosts.push((*host).to_string());
+        hosts.push(format!("www.{host}"));
+    }
+    for engine in SEARCH_ENGINES {
+        hosts.push(engine.host.to_string());
+        hosts.push(format!("www.{}", engine.host));
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+/// Exact allowlist rules safe to append for pre-v15 extensions (such as Chrome
+/// Web Store 0.5.17, which lacks `SEARCH_SURFACES` path-scoped rules). Unlike
+/// bare `google.com`, `www.google.com` never matches `mail.google.com`,
+/// `docs.google.com`, `drive.google.com`, or `gemini.google.com`, and
+/// `perplexity.ai/search` only matches search routes rather than `/library`.
+pub fn legacy_search_allowlist_rules() -> Vec<String> {
+    let mut rules: Vec<String> = Vec::new();
+    for host in GOOGLE_SEARCH_HOSTS {
+        rules.push(format!("www.{host}"));
+    }
+    for engine in SEARCH_ENGINES {
+        match engine.host {
+            "perplexity.ai" => {
+                rules.push("perplexity.ai/search".to_string());
+                rules.push("www.perplexity.ai/search".to_string());
+            }
+            "bing.com" | "ecosia.org" | "startpage.com" | "mojeek.com" | "qwant.com" => {
+                rules.push(format!("www.{}", engine.host));
+            }
+            _ => {
+                rules.push(engine.host.to_string());
+            }
+        }
+    }
+    rules.sort();
+    rules.dedup();
+    rules
+}
+/// The Chrome Web Store and the hosts Chrome needs to finish an install.
+///
+/// This is the app's own control plane. A session that blocks the store
+/// blocks the only way to (re)connect the browser extension, and a session
+/// with no extension cannot see or sweep browser tabs — so the user is
+/// left on a blocked page telling them to install the extension, on a
+/// route that the session itself blocks. There is no way out except
+/// ending the session. The store therefore stays reachable in every
+/// website-blocking shape that restricts browsing: `Allowlist`, `Auto`
+/// outside Standard, and Frozen.
+///
+/// Whole domain, every path: `chromewebstore.google.com` is a store, and
+/// telling the user "only this one listing" is not enforceable at the
+/// layers that work without the extension (the DNS policy, `/etc/hosts`
+/// and the packet filter only ever see a hostname — and the extension is
+/// precisely what is missing here).
+///
+/// Each extra host earns its place; verified against a live load of the
+/// Preelock listing rather than guessed:
+/// - `chrome.google.com` — the legacy store host Chrome still resolves.
+/// - `clients2.google.com` + `clients2.googleusercontent.com` — the CRX
+///   download (`/service/update2/crx`) and its blob CDN. Without them
+///   "Add to Chrome" completes and then fails to fetch anything.
+/// - `update.googleapis.com` — Chrome's update ping for the same download.
+/// - `chromewebstore.googleapis.com` — the store's own API host
+///   (`kChromeWebstoreApiURL` in Chromium's `extension_urls.cc`).
+/// - `accounts.google.com` — the install requires a signed-in Google
+///   account. Left blocked, a signed-out profile gets a spinner that
+///   never resolves, which is the same dead end in a different clothes.
+///   It stays a login form: `mail.google.com`, `docs.google.com` and
+///   `drive.google.com` remain subject to the session.
+/// - `www.gstatic.com`, `fonts.gstatic.com`, `fonts.googleapis.com` — the
+///   store's own `boq-chrome-webstore` JS/CSS bundle. Without it the
+///   listing renders with no controls. `dns_proxy::normalize_domain` drops
+///   the `www.`, so the native policy opens `gstatic.com` itself, which
+///   also carries `ssl.gstatic.com` and the `encrypted-tbn*` thumbnails.
+/// - `apis.google.com` — the Google JS client the store dialog loads.
+///   Only this host, never `google.com` itself.
+/// - `lh3.googleusercontent.com` — item icon and screenshot imagery. Only
+///   this host, so `doc.googleusercontent.com` and friends stay closed.
+///
+/// Deliberately excluded because the install completes without them:
+/// analytics and ads (`www.google-analytics.com`, `www.googletagmanager.com`,
+/// `play.google.com/log`, `ogads-pa.clients6.google.com`,
+/// `feedback-pa.clients6.google.com`). Each one was read off a live load of
+/// the Preelock listing, not assumed.
+///
+/// What still wins over this carve-out, exactly as with search engines: an
+/// exhausted allowance or site lock (`extra_blocked`), an app lock, the
+/// adult overlay, and a rule the user wrote for these hosts themselves.
+/// Blocklist mode is untouched — there the store is blocked only if the
+/// user put it in their own list, which is the requested behaviour. A
+/// no-internet session keeps blocking everything: it means "offline", and
+/// widening it would change what that mode is (same reasoning as
+/// `is_google_search_domain`).
+pub const EXTENSION_STORE_HOSTS: &[&str] = &[
+    "chromewebstore.google.com",
+    "chrome.google.com",
+    "clients2.google.com",
+    "clients2.googleusercontent.com",
+    "chromewebstore.googleapis.com",
+    "update.googleapis.com",
+    "accounts.google.com",
+    "www.gstatic.com",
+    "fonts.gstatic.com",
+    "fonts.googleapis.com",
+    "apis.google.com",
+    "lh3.googleusercontent.com",
+];
+/// True when `domain` is the Chrome Web Store or one of its install
+/// hosts. Host-level on purpose: every layer that enforces this (the DNS
+/// policy, the native blocklist, the tab sweep, the extension) is being
+/// asked only "may this host load at all", and the answer is yes for the
+/// whole store.
+pub fn is_extension_store_domain(domain: &str) -> bool {
+    let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    EXTENSION_STORE_HOSTS.contains(&host.as_str())
+}
+/// The hosts to add to a native allowlist so the store stays reachable.
+pub fn extension_store_hosts() -> Vec<String> {
+    EXTENSION_STORE_HOSTS
+        .iter()
+        .map(|host| (*host).to_string())
+        .collect()
+}
 /// Website-rule semantics (mirrored exactly in browser-extension/rules.js).
 /// Rule forms, stored normalized in FocusConfig.domains:
 /// - example.com: matches the host itself and any subdomain.
@@ -1210,6 +1535,164 @@ impl FocusReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn search_surfaces_are_the_engine_box_and_its_results_routes() {
+        // The address bar's search lands on the engine: box and results
+        // pages stay reachable, both in the host-only form (what the
+        // engine, the DNS policy and the tab redirect see) and in the
+        // path-aware form (what the extension and the AppleScript sweep
+        // see). Mirrored by browser-extension/rules.js.
+        for host in [
+            "google.com",
+            "www.google.com",
+            "WWW.Google.com.",
+            "google.co.in",
+            "bing.com",
+            "www.bing.com",
+            "duckduckgo.com",
+            "html.duckduckgo.com",
+            "lite.duckduckgo.com",
+            "search.brave.com",
+            "startpage.com",
+            "ecosia.org",
+            "mojeek.com",
+            "qwant.com",
+            "perplexity.ai",
+        ] {
+            assert!(is_search_engine_domain(host), "{host}");
+            assert!(is_search_surface(host, "/"), "{host} box");
+        }
+        assert!(is_search_surface("www.google.com", "/search"));
+        assert!(is_search_surface("www.google.com", "/search/"));
+        assert!(is_search_surface("www.google.com", "/webhp"));
+        assert!(is_search_surface("www.google.co.in", "/search"));
+        assert!(is_search_surface("search.brave.com", "/images"));
+        assert!(is_search_surface("html.duckduckgo.com", "/lite/"));
+        assert!(is_search_surface("www.startpage.com", "/sp/search"));
+        assert!(is_search_surface("www.perplexity.ai", "/search/github"));
+        // Not search surfaces: another product of the same vendor, or a
+        // different page of the engine.
+        assert!(!is_search_engine_domain("mail.google.com"));
+        assert!(!is_search_engine_domain("docs.google.com"));
+        assert!(!is_search_engine_domain("drive.google.com"));
+        assert!(!is_search_engine_domain("www.google.com.evil.com"));
+        assert!(!is_search_engine_domain("notgoogle.com"));
+        assert!(!is_search_engine_domain("instagram.com"));
+        assert!(!is_search_engine_domain(""));
+        assert!(!is_search_surface("www.google.com", "/maps"));
+        assert!(!is_search_surface("mail.google.com", "/search"));
+        assert!(!is_search_surface("www.perplexity.ai", "/library"));
+        assert!(!is_search_surface("search.brave.com", "/settings"));
+        // The DNS allowlist carries every canonical host, without repeats.
+        let hosts = search_engine_hosts();
+        for expected in [
+            "google.com",
+            "www.google.com",
+            "search.brave.com",
+            "perplexity.ai",
+        ] {
+            assert!(hosts.contains(&expected.to_string()), "{expected}");
+        }
+        let unique: std::collections::HashSet<&String> = hosts.iter().collect();
+        assert_eq!(hosts.len(), unique.len());
+        let legacy = legacy_search_allowlist_rules();
+        assert!(legacy.contains(&"www.google.com".to_string()));
+        assert!(legacy.contains(&"www.google.co.in".to_string()));
+        assert!(legacy.contains(&"perplexity.ai/search".to_string()));
+        assert!(!legacy.contains(&"google.com".to_string()));
+        assert!(!legacy.contains(&"perplexity.ai".to_string()));
+    }
+
+    #[test]
+    fn the_extension_store_is_never_a_blocked_host() {
+        for host in EXTENSION_STORE_HOSTS {
+            assert!(is_extension_store_domain(host), "{host}");
+        }
+        assert!(is_extension_store_domain("chromewebstore.google.com"));
+        // Case, whitespace and the trailing root dot are not identity.
+        assert!(is_extension_store_domain("  ChromeWebStore.Google.COM. "));
+        // Real host equality, never a suffix match.
+        for lookalike in [
+            "chromewebstore.google.com.evil.com",
+            "notchromewebstore.google.com",
+            "chromewebstore.google.comx",
+            "",
+        ] {
+            assert!(
+                !is_extension_store_domain(lookalike),
+                "{lookalike} is not the store"
+            );
+        }
+        // Neighbours that were not asked for and stay subject to the
+        // session like any other website. The carve-out lists exact hosts,
+        // never `google.com` or `googleusercontent.com` themselves, so the
+        // products people get distracted by all stay behind the session.
+        for neighbour in [
+            "mail.google.com",
+            "docs.google.com",
+            "drive.google.com",
+            "calendar.google.com",
+            "meet.google.com",
+            "news.google.com",
+            "images.google.com",
+            "translate.google.com",
+            "google.com",
+            "www.google.com",
+            "youtube.com",
+            "www.youtube.com",
+            "play.google.com",
+            "gemini.google.com",
+            "chatgpt.com",
+            "www.google-analytics.com",
+            "www.googletagmanager.com",
+            "doc.googleusercontent.com",
+            "clients2.googleusercontent.com.evil.com",
+        ] {
+            assert!(
+                !is_extension_store_domain(neighbour),
+                "{neighbour} is not part of the carve-out"
+            );
+        }
+    }
+
+    #[test]
+    fn the_store_carve_out_matches_the_extension() {
+        // browser-extension/rules.js mirrors this host list. A host added on
+        // one side only means the extension blocks what the DNS policy
+        // allows, or the reverse, and the reconnect flow breaks again.
+        let js = include_str!("../../browser-extension/rules.js");
+        let block = js
+            .split("export const EXTENSION_STORE_HOSTS = [")
+            .nth(1)
+            .and_then(|rest| rest.split("];").next())
+            .unwrap_or("");
+        for host in EXTENSION_STORE_HOSTS {
+            assert!(
+                block.contains(&format!("'{host}'")),
+                "rules.js is missing {host}"
+            );
+        }
+        assert_eq!(
+            block.matches('\'').count() / 2,
+            EXTENSION_STORE_HOSTS.len(),
+            "rules.js and focus.rs no longer list the same store hosts"
+        );
+    }
+
+    #[test]
+    fn the_store_carve_out_covers_the_url_the_app_opens() {
+        // The page "Connect browser" opens must sit inside the carve-out,
+        // or the dead end this fixes comes straight back. Read from the
+        // constant itself, so a URL change that leaves the store fails.
+        let url = crate::setup::EXTENSION_STORE_URL;
+        let host = url
+            .split_once("://")
+            .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+            .unwrap_or("");
+        assert_eq!(host, "chromewebstore.google.com");
+        assert!(is_extension_store_domain(host), "{url}");
+        assert!(extension_store_hosts().iter().any(|h| h.as_str() == host));
+    }
     #[test]
     fn protected_covers_preelock_in_every_form() {
         // The app must never hide its own window: in a bundled build
@@ -1856,5 +2339,23 @@ mod safari_session_rules {
         plain.website_blocking = WebsiteBlocking::None;
         plain.attention.work_apps = vec!["com.apple.Safari".into()];
         assert!(validate(plain).is_ok());
+    }
+
+    #[test]
+    fn os_overlays_are_protected_from_blocking() {
+        for id in [
+            "com.apple.Spotlight",
+            "com.apple.notificationcenterui",
+            "com.apple.UserNotificationCenter",
+            "com.apple.UnmountAssistantAgent",
+            "com.apple.loginwindow",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe",
+            r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+            r"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe",
+        ] {
+            assert!(protected(id), "expected {id} to be protected");
+        }
+        assert!(!protected("com.spotify.client"));
+        assert!(!protected(r"C:\Program Files\Spotify\Spotify.exe"));
     }
 }

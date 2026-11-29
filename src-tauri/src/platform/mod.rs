@@ -26,6 +26,11 @@ pub struct Sample {
     /// Whether the desktop session is currently locked or in loginwindow.
     #[serde(default)]
     pub screen_locked: bool,
+    /// Whether the foreground process is an OS shell/overlay/helper
+    /// (Spotlight, Search, Notification Center, Start Menu, Lock screen,
+    /// XPC/UI agent, etc.) rather than a user application.
+    #[serde(default)]
+    pub system_ui: bool,
 }
 #[cfg(target_os = "macos")]
 mod macos;
@@ -48,16 +53,16 @@ pub struct WebSample {
 pub use macos::{
     activate_app, activate_existing_instance, app_icon, applications, approve_quit,
     browser_automation_status, camera_permission, camera_start, camera_status, camera_stop,
-    close_blocked_tab, deactivate_and_exit, hide, hide_from_dock, init_background_daemon,
-    install_notification_delegate, installed_browsers, pump_runloop, redirect_browser_blocked,
-    redirect_safari_blocked, register_application_restart, request_camera, request_gui_activation,
-    sample, web_sample,
+    deactivate_and_exit, headless_identity_violation, hide, init_background_daemon,
+    install_notification_delegate, installed_applications, installed_browsers, pump_runloop,
+    redirect_blocked_tab, redirect_browser_blocked, redirect_safari_blocked,
+    register_application_restart, request_camera, request_gui_activation, sample, web_sample,
 };
 #[cfg(target_os = "windows")]
 pub use windows::{
     activate_app, activate_existing_instance, app_icon, applications, browser_automation_status,
     camera_permission, camera_start, camera_status, camera_stop, deactivate_and_exit, hide,
-    installed_browsers, redirect_browser_blocked, redirect_safari_blocked,
+    installed_applications, installed_browsers, redirect_browser_blocked, redirect_safari_blocked,
     register_application_restart, request_camera, request_gui_activation, sample, web_sample,
 };
 
@@ -143,6 +148,9 @@ mod unsupported {
     pub fn applications() -> Result<Vec<Application>, String> {
         Err("Unsupported desktop platform.".into())
     }
+    pub fn installed_applications() -> Result<Vec<Application>, String> {
+        Err("Unsupported desktop platform.".into())
+    }
     pub fn sample() -> Result<Sample, String> {
         Err("Unsupported desktop platform.".into())
     }
@@ -182,8 +190,8 @@ mod unsupported {
     pub fn browser_automation_status(_: &str, _: bool) -> i32 {
         0
     }
-    pub fn close_blocked_tab(_: &str, _: &str) -> bool {
-        false
+    pub fn redirect_blocked_tab(_: &str, _: &str, _: &str) -> i32 {
+        0
     }
     pub fn redirect_browser_blocked(_: &str, _: u32) {}
     pub fn register_application_restart(_args: &str) {}
@@ -217,6 +225,8 @@ pub fn enable_background_startup() -> Result<(), String> {
 /// M2: hide the tray-only process from the Dock / Cmd-Tab. macOS
 /// provides this via `macos::hide_from_dock`; on Windows and Linux
 /// a windowless process shows no taskbar entry, so this is a no-op.
+/// Bring an already-running GUI to the front. On Windows and Linux a
+/// windowless helper never owns a taskbar entry, so there is nothing to do.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn activate_existing_instance() -> bool {
     false
@@ -228,10 +238,20 @@ pub fn request_gui_activation(_source: &str, _correlation: &str) -> GuiActivatio
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn hide_from_dock() {}
+pub fn init_background_daemon() {}
+
+/// The single-application-identity guard. Only macOS registers processes with
+/// LaunchServices by bundle id, so the other platforms have nothing to check
+/// and always report "clean".
+#[cfg(not(target_os = "macos"))]
+pub fn headless_identity_violation() -> Option<bool> {
+    Some(false)
+}
 
 #[cfg(not(target_os = "macos"))]
-pub fn init_background_daemon() {}
+pub fn application_identity_count() -> u32 {
+    0
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn approve_quit() {}

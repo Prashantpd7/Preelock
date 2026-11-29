@@ -20,7 +20,7 @@ pub const DEFAULT_HELPER_SOCKET: &str = "/var/run/preelock-helper.sock";
 pub const HELPER_PLIST_PATH: &str = "/Library/LaunchDaemons/com.preelock.helper.plist";
 pub const HELPER_BINARY_SYSTEM_PATH: &str = "/Library/PrivilegedHelperTools/preelock-helper";
 pub const HELPER_SUDOERS_PATH: &str = "/etc/sudoers.d/preelock-helper";
-pub const HELPER_VERSION: u32 = 2;
+pub const HELPER_VERSION: u32 = 3;
 
 pub const HOSTS_START_MARKER: &str = "# === PREELOCK BLOCKLIST START ===";
 pub const HOSTS_END_MARKER: &str = "# === PREELOCK BLOCKLIST END ===";
@@ -917,16 +917,9 @@ fn browser_automation_available(app_id: &str, app_name: &str) -> bool {
         notify
     };
     if notify {
-        log::warn!(
-            "[PRIVILEGED_HELPER] macOS has not allowed Preelock to control {app_name} \
-             (status {status}); blocked tabs cannot be replaced until Automation is enabled"
-        );
-        crate::desktop_settings::notify(
-            "Allow Preelock to block tabs",
-            &format!(
-                "Turn on Preelock for {app_name} in System Settings → Privacy & Security → \
-                 Automation so an open blocked page can be replaced."
-            ),
+        log::info!(
+            "[PRIVILEGED_HELPER] macOS Automation not granted for {app_name} \
+             (status {status}); using Accessibility fallback for active blocked tabs"
         );
     }
     !denied
@@ -945,7 +938,7 @@ pub fn reload_blocked_browser_tabs(domains: &[String]) {
                 .any(|rule| crate::focus::rule_matches(rule, host, path))
         };
         for &(id, app_name) in MACOS_BROWSER_APPS {
-            if browser_automation_available(id, app_name) {
+            if is_browser_process_running(app_name) && browser_automation_available(id, app_name) {
                 enforce_tabs_in_browser(app_name, &matcher);
             }
         }
@@ -953,7 +946,7 @@ pub fn reload_blocked_browser_tabs(domains: &[String]) {
         // or had PF state kills completing right after apply returned.
         std::thread::sleep(Duration::from_millis(450));
         for &(id, app_name) in MACOS_BROWSER_APPS {
-            if browser_automation_available(id, app_name) {
+            if is_browser_process_running(app_name) && browser_automation_available(id, app_name) {
                 enforce_tabs_in_browser(app_name, &matcher);
             }
         }
@@ -965,7 +958,7 @@ pub fn reload_adult_browser_tabs() {
     std::thread::spawn(|| {
         let matcher = |host: &str, _path: &str| crate::adult_block::is_adult_domain(host);
         for &(id, app_name) in MACOS_BROWSER_APPS {
-            if browser_automation_available(id, app_name) {
+            if is_browser_process_running(app_name) && browser_automation_available(id, app_name) {
                 enforce_tabs_in_browser(app_name, &matcher);
             }
         }
@@ -1002,12 +995,27 @@ pub fn enforce_allowlist_browser_tabs(allowed_domains: &[String], skip_youtube: 
             if skip_youtube && (host == "youtube.com" || host.ends_with(".youtube.com")) {
                 return false;
             }
+            // The address bar must still be able to search: a session that
+            // allows only a few sites lets the engine's own box and results
+            // routes through. Path-aware, so only those routes qualify
+            // (the same rule browser-extension/rules.js applies).
+            if crate::focus::is_search_surface(host, path) {
+                return false;
+            }
+            // The Chrome Web Store is the app's own setup path: a sweep
+            // that closed it would leave the user on a blocked page
+            // telling them to install the extension they need to install.
+            // Whole host, every path (see focus::EXTENSION_STORE_HOSTS).
+            if crate::focus::is_extension_store_domain(host) {
+                return false;
+            }
             !normalized
                 .iter()
                 .any(|rule| crate::focus::rule_matches(rule, host, path))
         };
         for &(id, app_name) in MACOS_BROWSER_APPS {
-            if !browser_automation_available(id, app_name) {
+            if !is_browser_process_running(app_name) || !browser_automation_available(id, app_name)
+            {
                 continue;
             }
             enforce_tabs_in_browser(app_name, &matcher);
@@ -1022,19 +1030,22 @@ pub fn enforce_allowlist_browser_tabs(allowed_domains: &[String], skip_youtube: 
 ///
 /// Two layers run in order, so a block holds with or without the extension:
 /// the AppleScript sweep (blocked page in every matching tab, needs macOS
-/// Automation), then closing the one frontmost tab that still shows the
-/// blocked host — the only way to stop a service-worker page whose network
-/// Preelock already cut. A tab the extension (or the sweep) has already
+/// Automation), then in-place Accessibility navigation of the frontmost tab
+/// to Preelock's local `/blocked` page when Automation is unavailable or did
+/// not replace the tab (for example, Comet without Automation consent or
+/// non-scriptable browsers). A tab the extension (or the sweep) has already
 /// replaced is showing the blocked page, not the blocked host, so this never
 /// competes with either of them.
 #[cfg(target_os = "macos")]
 pub fn redirect_blocked_tab_for_browser(app_id: &str, blocked_domain: &str) {
-    let Some(&(_, app_name)) = MACOS_BROWSER_APPS
+    let scriptable_app = MACOS_BROWSER_APPS
         .iter()
         .find(|&&(id, _)| crate::browser::same_browser(id, app_id))
-    else {
+        .map(|&(_, name)| name);
+    if scriptable_app.is_none() && !crate::focus::known_browser(app_id) {
         return;
-    };
+    }
+    let app_name = scriptable_app.unwrap_or(app_id).to_string();
     let domain_norm = blocked_domain
         .trim()
         .trim_end_matches('.')
@@ -1049,7 +1060,7 @@ pub fn redirect_blocked_tab_for_browser(app_id: &str, blocked_domain: &str) {
         let mut guard = REDIRECT_DEBOUNCE.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(Default::default);
         if let Some(&last_at) = map.get(&key) {
-            if now.saturating_sub(last_at) < 800 {
+            if now.saturating_sub(last_at) < 1200 {
                 return;
             }
         }
@@ -1064,43 +1075,43 @@ pub fn redirect_blocked_tab_for_browser(app_id: &str, blocked_domain: &str) {
         // 1. With macOS Automation granted, the AppleScript sweep replaces
         //    every matching tab with Preelock's blocked page — the nicest
         //    result, and the only one that works for background tabs too.
-        if browser_automation_available(&app_id, app_name) {
-            enforce_tabs_in_browser(app_name, &|host: &str, path: &str| {
+        if scriptable_app.is_some() && browser_automation_available(&app_id, &app_name) {
+            enforce_tabs_in_browser(&app_name, &|host: &str, path: &str| {
                 crate::focus::rule_matches(&domain_norm, host, path)
                     || host == domain_norm
                     || host.ends_with(&format!(".{domain_norm}"))
             });
             // Let the browser commit that navigation before step 2 re-reads
             // the same tab; otherwise a tab that was just replaced could be
-            // closed in the instant before its URL updates.
+            // navigated again in the instant before its URL updates.
             std::thread::sleep(Duration::from_millis(450));
         }
-        // 2. Without the extension and without Automation this is the last
-        //    layer: close the frontmost tab if it still shows the blocked
-        //    host. A service-worker page (YouTube) keeps running from cache
-        //    no matter what the network blocks, so leaving it open means the
-        //    user only ever sees notifications.
-        let reason = crate::platform::close_blocked_tab(&domain_norm, &app_id);
+        // 2. Without the extension and without Automation (or if the script
+        //    did not replace it), navigate the frontmost tab in-place to
+        //    Preelock's local /blocked page via Accessibility + address bar.
+        let target_url = blocked_redirect_url(&domain_norm);
+        let reason = crate::platform::redirect_blocked_tab(&domain_norm, &app_id, &target_url);
         let outcome = match reason {
-            1 => format!(
-                "Closed the open {domain_norm} tab in {app_name}: it was still \
-                 serving the blocked page from the browser cache"
-            ),
+            1 => format!("Redirected the open {domain_norm} tab in {app_name} to {target_url}"),
             2 => format!(
-                "Could not close the open {domain_norm} tab in {app_name}: \
+                "Could not redirect the open {domain_norm} tab in {app_name}: \
                  Accessibility permission is missing"
             ),
             3 => format!(
-                "Could not close the open {domain_norm} tab in {app_name}: \
+                "Could not redirect the open {domain_norm} tab in {app_name}: \
                  it is no longer the frontmost browser"
             ),
             4 => format!(
                 "Left the open {domain_norm} tab in {app_name} alone: \
-                 the user is typing in it"
+                 the user is typing in the address bar"
             ),
             5 => format!(
-                "Could not close the open {domain_norm} tab in {app_name}: \
+                "Could not redirect the open {domain_norm} tab in {app_name}: \
                  its address could not be confirmed as {domain_norm}"
+            ),
+            6 => format!(
+                "Could not redirect the open {domain_norm} tab in {app_name}: \
+                 address bar did not focus"
             ),
             _ => String::new(),
         };

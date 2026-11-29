@@ -44,9 +44,12 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Wind
 # feature provides the MSIX startupTask state/consent API.
 windows = { version = "0.62", features = [
     "ApplicationModel",
+    "ApplicationModel_Core",
     "Data_Xml_Dom",
     "Foundation",
+    "Foundation_Collections",
     "Graphics_Imaging",
+    "Management_Deployment",
     "Media",
     "Media_Capture",
     "Media_FaceAnalysis",
@@ -55,10 +58,12 @@ windows = { version = "0.62", features = [
     # Native website identification: UI Automation reads the Chromium
     # address bar value (no extension, no process-memory inspection).
     # VARIANT is the property-condition value type.
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Variant",
     "Win32_System_Ole",
     "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
 ] }
 
 [dev-dependencies]

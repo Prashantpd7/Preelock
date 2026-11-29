@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Bell, BellOff } from 'lucide-react';
 import { NumberInput } from '../components/NumberInput';
+import { TimePicker } from '../components/DateTimePicker';
 import { PermissionsPanel } from '../components/PermissionsPanel';
 import { PageHeading } from '../components/ui';
 import {
@@ -572,13 +573,12 @@ export function Settings({
                     title="Reminder time"
                     hint="Your computer’s local time."
                   >
-                    <input
-                      aria-label="Reminder time"
-                      className="time-input"
-                      type="time"
+                    <TimePicker
+                      ariaLabel="Reminder time"
+                      className="time-picker-compact"
                       value={draft.reminder_time}
                       disabled={disabled || !notificationsOn}
-                      onChange={(e) => change('reminder_time', e.target.value)}
+                      onChange={(value) => change('reminder_time', value)}
                     />
                   </SettingRow>
                   <SettingRow title="Repeat">

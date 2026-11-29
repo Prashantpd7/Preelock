@@ -75,7 +75,10 @@ import { selfTest } from './self-test.js';
 // response). Builds up to 0.5.6 also reported 13, so the desktop could not
 // tell them apart and silently claimed adult blocking was active in a browser
 // whose extension had no adult support at all.
-const EXTENSION_VERSION = 14;
+// 15: search engines stay reachable in an allowlist session (see
+// SEARCH_SURFACES in rules.js): the engine's box and results routes are
+// allowed, so a search from the address bar is no longer blocked.
+const EXTENSION_VERSION = 15;
 // Learned UC-id <-> @handle aliases. YouTube's player data names a
 // video's stable channel id, the page metadata names its handle, and a
 // Preelock rule may use either form. Identities observed together for

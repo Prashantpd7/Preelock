@@ -10,6 +10,7 @@ import {
   type AppCategory,
   type CategoryOverrides,
 } from '../services/appCategories';
+import { isNoiseScreenTimeApp } from '../services/appLocks';
 import { RowIcon } from '../components/AppIcon';
 import type { ScreenTimeBucket } from '../types';
 import {
@@ -120,7 +121,9 @@ export function ScreenTime() {
   // range total, so the list and the chart above it always agree.
   const dayBuckets = buckets.filter(
     (bucket) =>
-      bucket.day_ms === selectedDay && (kind === 'all' || bucket.kind === kind),
+      bucket.day_ms === selectedDay &&
+      (kind === 'all' || bucket.kind === kind) &&
+      !(bucket.kind === 'app' && isNoiseScreenTimeApp(bucket.target)),
   );
   const grouped = new Map<string, ScreenTimeBucket>();
   for (const bucket of dayBuckets) {

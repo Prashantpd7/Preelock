@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { FirstRunPermissions } from '../components/PermissionsGuide';
 import { HelperReminderPrompt } from '../components/HelperReminderPrompt';
+import { AppNotice } from '../components/AppNotice';
 import { ActiveSessionBanner } from '../components/ActiveSessionBanner';
 import { BreakBar } from '../components/BreakBar';
 import { PreSessionWarning } from '../components/PreSessionWarning';
@@ -103,6 +104,7 @@ export function AppLayout() {
       </aside>
       <div className="main-shell" inert={isPaused ? true : undefined}>
         <main>
+          <AppNotice />
           <ActiveSessionBanner />
           <BreakBar />
           <PreSessionWarning />

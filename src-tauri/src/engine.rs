@@ -123,11 +123,63 @@ fn browser_domain_relevant(
         false,
     )
 }
+/// The single search host the no-internet (offline) branch has always let
+/// through. Deliberately NOT the full `focus::is_search_engine_domain` set:
+/// an offline session closes browsing, and widening what stays reachable
+/// there would change what that mode means. Every allowlist-shaped decision
+/// (Allowlist, Auto outside Standard, Frozen) uses the full set instead.
 fn is_google_search_domain(domain: &str) -> bool {
     let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     d == "google.com" || d == "www.google.com"
 }
 
+/// The Chrome Web Store is the app's own setup path, so it is neither
+/// focused work nor distraction: `Some(true)` would credit the user for
+/// browsing an extension store and `Some(false)` would charge them
+/// distracted time and raise the "distracted" state. Returning true here
+/// means the caller leaves `browser_relevant` unset, which is the third
+/// state a blank tab already uses — classify() resolves it to
+/// `State::Unknown`, so the clock sits still.
+///
+/// A session that names the store itself has already decided something,
+/// and that wins: an allowlist containing it is the user choosing it as
+/// work, a blocklist containing it is the user blocking it. Only the
+/// silent case pauses.
+fn extension_store_pauses_timer(domains: &[String], domain: &str) -> bool {
+    crate::focus::is_extension_store_domain(domain)
+        && !domains.iter().any(|d| rule_matches(d, domain, ""))
+}
+
+/// Search surfaces (Google, Bing, DuckDuckGo, Brave Search, Perplexity, etc.)
+/// stay open so the user can look things up, and pause the focus timer as
+/// `State::Unknown` rather than counting as distracted time — unless the user
+/// explicitly listed the search engine as a work site/exception (which runs the
+/// timer) or explicitly blocked it / hit a `search:` keyword block (which
+/// counts as distracted).
+fn search_engine_pauses_timer(
+    focus: &crate::focus::FocusConfig,
+    domains: &[String],
+    domain: &str,
+    explicitly_blocked: bool,
+) -> bool {
+    if !focus.general_internet
+        || explicitly_blocked
+        || !crate::focus::is_search_engine_domain(domain)
+    {
+        return false;
+    }
+    !timer_browser_domain_relevant(
+        &focus.mode,
+        &focus.website_blocking,
+        domains,
+        &focus.exceptions,
+        domain,
+        focus.block_adult_content,
+        focus.youtube_allow_watch_later,
+    )
+}
+
+#[cfg(test)]
 fn browser_domain_relevant_with_exceptions(
     mode: &Mode,
     website_blocking: &WebsiteBlocking,
@@ -169,14 +221,79 @@ fn browser_domain_relevant_with_exceptions(
     });
     match website_blocking {
         WebsiteBlocking::Blocklist => !in_domains,
-        WebsiteBlocking::Allowlist => in_domains || is_google_search_domain(active_domain),
+        WebsiteBlocking::Allowlist => {
+            in_domains
+                || crate::focus::is_search_engine_domain(active_domain)
+                || crate::focus::is_extension_store_domain(active_domain)
+        }
         // No website blocking: any site is fine.
         WebsiteBlocking::None => true,
         // Sessions saved before the choice existed follow the extension
         // policy: blocklist in Standard, allowlist otherwise.
         WebsiteBlocking::Auto => match mode {
             Mode::Standard => !in_domains,
-            _ => in_domains || is_google_search_domain(active_domain),
+            _ => {
+                in_domains
+                    || crate::focus::is_search_engine_domain(active_domain)
+                    || crate::focus::is_extension_store_domain(active_domain)
+            }
+        },
+    }
+}
+
+/// Focus-timer relevance for the active browser domain.
+/// Unlike blocking/reachability (which keeps search engines open so the
+/// user can search toward an allowed website), the focus timer must pause
+/// whenever the user is searching (Google, Bing, DuckDuckGo, Brave Search,
+/// Perplexity/Comet new-tab, etc.) or visiting any unchosen site, unless
+/// the user explicitly added that domain to their allowed list / exceptions.
+fn timer_browser_domain_relevant(
+    mode: &Mode,
+    website_blocking: &WebsiteBlocking,
+    domains: &[String],
+    exceptions: &[String],
+    active_domain: &str,
+    block_adult: bool,
+    youtube_allow_watch_later: bool,
+) -> bool {
+    if block_adult
+        && !matches!(website_blocking, WebsiteBlocking::None)
+        && ADULT_DOMAINS
+            .iter()
+            .any(|d| rule_matches(d, active_domain, ""))
+    {
+        return false;
+    }
+    if youtube_allow_watch_later && rule_matches("youtube.com", active_domain, "") {
+        return true;
+    }
+    let effective_blocklist = matches!(website_blocking, WebsiteBlocking::Blocklist)
+        || (matches!(website_blocking, WebsiteBlocking::Auto) && matches!(mode, Mode::Standard));
+    let whole_site_allowlist = matches!(website_blocking, WebsiteBlocking::Allowlist)
+        || (matches!(website_blocking, WebsiteBlocking::Auto) && !matches!(mode, Mode::Standard));
+    if effective_blocklist
+        && exceptions
+            .iter()
+            .any(|d| rule_matches(d, active_domain, ""))
+    {
+        return true;
+    }
+    let in_domains = domains.iter().any(|d| {
+        if whole_site_allowlist {
+            let host_rule = crate::focus::allowlist_host_rule(d);
+            rule_matches(&host_rule, active_domain, "")
+        } else {
+            rule_matches(d, active_domain, "")
+        }
+    });
+    let search_engine = crate::focus::is_search_engine_domain(active_domain);
+    match website_blocking {
+        WebsiteBlocking::Blocklist => !in_domains && !search_engine,
+        WebsiteBlocking::Allowlist => in_domains,
+        WebsiteBlocking::None => !search_engine || in_domains,
+        WebsiteBlocking::Auto => match mode {
+            Mode::Standard => !in_domains && !search_engine,
+            _ => in_domains,
         },
     }
 }
@@ -383,6 +500,18 @@ pub fn compute_session_native_domains(
         }
         doms.extend(cdn);
         doms.push("challenges.cloudflare.com".to_string());
+        // The Chrome Web Store is never inside an allowlist session. A
+        // session that blocks it blocks the only way to (re)connect the
+        // extension, and without the extension the app cannot see or
+        // sweep browser tabs — a dead end with no exit except ending the
+        // session. Same hosts the extension policy carves out in
+        // browser-extension/rules.js; keep the two in sync.
+        for host in crate::focus::extension_store_hosts() {
+            let norm = crate::dns_proxy::normalize_domain(&host);
+            if !norm.is_empty() && !doms.contains(&norm) {
+                doms.push(norm);
+            }
+        }
         doms.sort();
         doms.dedup();
 
@@ -1726,9 +1855,14 @@ impl Engine {
                             doms.push(d.clone());
                         }
                     } else {
-                        for g in ["google.com", "www.google.com"] {
-                            if !doms.iter().any(|d| d == g) {
-                                doms.push(g.into());
+                        // The address bar must still be able to search: the
+                        // search engines a session allows by rule (see
+                        // focus.rs) resolve natively too, exactly as the
+                        // extension policy allows them.
+                        for g in crate::focus::search_engine_hosts() {
+                            let norm = crate::dns_proxy::normalize_domain(&g);
+                            if !norm.is_empty() && !doms.contains(&norm) {
+                                doms.push(norm);
                             }
                         }
                         if !distraction_blocks.is_empty() {
@@ -1844,7 +1978,9 @@ impl Engine {
             return !is_google_search_domain(&domain);
         }
         if s.focus.frozen.enabled {
-            if is_google_search_domain(&domain) {
+            if crate::focus::is_search_engine_domain(&domain)
+                || crate::focus::is_extension_store_domain(&domain)
+            {
                 return false;
             }
             return !s
@@ -1895,7 +2031,9 @@ impl Engine {
                 .iter()
                 .any(|rule| crate::focus::rule_matches(rule, &domain, ""));
         }
-        if is_google_search_domain(&domain) {
+        if crate::focus::is_search_engine_domain(&domain)
+            || crate::focus::is_extension_store_domain(&domain)
+        {
             return false;
         }
         !s.focus
@@ -2555,7 +2693,11 @@ impl Engine {
             } else {
                 s.status = Status::Running;
                 s.started_at.get_or_insert(now);
-                s.deadline_ms = Some(now + s.remaining_ms as i64);
+                s.deadline_ms = if s.focus.attention.enabled {
+                    None
+                } else {
+                    Some(now.saturating_add(s.remaining_ms.min(i64::MAX as u64) as i64))
+                };
             }
             s.report.event(
                 now,
@@ -3909,7 +4051,7 @@ impl Engine {
             }
             return Ok(());
         }
-        let now = tick_wall;
+        let now = clock::now();
         let tick = clock::continuous_ms();
         let delta = tick.saturating_sub(self.sample_anchor);
         self.sample_anchor = tick;
@@ -4060,7 +4202,11 @@ impl Engine {
             if connected_browsers_ready {
                 s.status = Status::Running;
                 s.started_at.get_or_insert(now);
-                s.deadline_ms = Some(now + s.remaining_ms as i64);
+                s.deadline_ms = if s.focus.attention.enabled {
+                    None
+                } else {
+                    Some(now.saturating_add(s.remaining_ms.min(i64::MAX as u64) as i64))
+                };
                 s.report.enforcement = if any_connected {
                     "Browser filter acknowledged".into()
                 } else {
@@ -4194,6 +4340,7 @@ impl Engine {
                             });
                             let session_rules_blocked = !in_break
                                 && !sample.id.is_empty()
+                                && !sample.system_ui
                                 && s.focus
                                     .blocked_sample(&sample.id, &sample.path, &sample.title);
                             // Step 11 fail-closed: the session browser
@@ -4275,6 +4422,7 @@ impl Engine {
                             // paired) — so the timer could never run in any
                             // browser at all. The domain itself decides
                             // relevance below; the browser is incidental.
+                            let active_browser = self.browser_status_for_app(&sample.id);
                             if !sample.id.is_empty() && crate::focus::known_browser(&sample.id) {
                                 // In Standard mode the relevance list is the
                                 // attention work domains, unless the user
@@ -4295,16 +4443,28 @@ impl Engine {
                                 // still proves distraction — so channel_blocked
                                 // counts even with an empty active domain, unlike
                                 // search_distracted, which always has one.
-                                if browser.activity_fresh
-                                    && browser.browser_focused
-                                    && (browser.channel_blocked
-                                        || !browser.active_domain.is_empty())
+                                if active_browser.activity_fresh
+                                    && active_browser.browser_focused
+                                    && (active_browser.channel_blocked
+                                        || !active_browser.active_domain.is_empty())
                                 {
-                                    if !browser.active_domain.is_empty() {
-                                        self.sticky_browser_domain = Some((
-                                            sample.id.clone(),
-                                            browser.active_domain.clone(),
-                                        ));
+                                    // Prefer the live synchronous native domain when it already
+                                    // sees a different http(s) site (the extension heartbeat
+                                    // can lag up to 1.5s across tab switches or new searches).
+                                    let live_domain = native_site_for_session
+                                        .as_ref()
+                                        .filter(|n| {
+                                            !active_browser.search_distracted
+                                                && !active_browser.channel_blocked
+                                                && !n.domain.eq_ignore_ascii_case(
+                                                    &active_browser.active_domain,
+                                                )
+                                        })
+                                        .map(|n| n.domain.as_str())
+                                        .unwrap_or(active_browser.active_domain.as_str());
+                                    if !live_domain.is_empty() {
+                                        self.sticky_browser_domain =
+                                            Some((sample.id.clone(), live_domain.to_string()));
                                     }
                                     // A search page whose query matches a keyword rule is
                                     // distracted, whatever the domain rules say: the engine
@@ -4315,20 +4475,40 @@ impl Engine {
                                     // script blocked); an excepted page never reports
                                     // channel_blocked, so exceptions still win.
                                     signals.browser_relevant = Some(
-                                        if browser.search_distracted || browser.channel_blocked {
+                                        if active_browser.search_distracted
+                                            || active_browser.channel_blocked
+                                        {
                                             false
                                         } else {
-                                            browser_domain_relevant_with_exceptions(
+                                            timer_browser_domain_relevant(
                                                 &s.focus.mode,
                                                 &s.focus.website_blocking,
                                                 domains,
                                                 &s.focus.exceptions,
-                                                &browser.active_domain,
+                                                live_domain,
                                                 s.focus.block_adult_content,
                                                 s.focus.youtube_allow_watch_later,
                                             )
                                         },
                                     );
+                                    // On the Chrome Web Store or an unchosen
+                                    // search engine, the clock pauses instead:
+                                    // neither productive nor distracted.
+                                    if extension_store_pauses_timer(domains, live_domain)
+                                        || (!active_browser.search_distracted
+                                            && !active_browser.channel_blocked
+                                            && search_engine_pauses_timer(
+                                                &s.focus,
+                                                domains,
+                                                live_domain,
+                                                self.is_domain_blocked_for_native_redirect(
+                                                    live_domain,
+                                                    now,
+                                                ),
+                                            ))
+                                    {
+                                        signals.browser_relevant = None;
+                                    }
                                 } else if let Some(native) = &native_site_for_session {
                                     self.sticky_browser_domain =
                                         Some((sample.id.clone(), native.domain.clone()));
@@ -4342,16 +4522,28 @@ impl Engine {
                                     // tab has no domain, so native_site is None
                                     // there and browser_relevant stays unset — the
                                     // timer pauses, exactly as the user asked.
-                                    signals.browser_relevant =
-                                        Some(browser_domain_relevant_with_exceptions(
-                                            &s.focus.mode,
-                                            &s.focus.website_blocking,
+                                    signals.browser_relevant = Some(timer_browser_domain_relevant(
+                                        &s.focus.mode,
+                                        &s.focus.website_blocking,
+                                        domains,
+                                        &s.focus.exceptions,
+                                        &native.domain,
+                                        s.focus.block_adult_content,
+                                        s.focus.youtube_allow_watch_later,
+                                    ));
+                                    if extension_store_pauses_timer(domains, &native.domain)
+                                        || search_engine_pauses_timer(
+                                            &s.focus,
                                             domains,
-                                            &s.focus.exceptions,
                                             &native.domain,
-                                            s.focus.block_adult_content,
-                                            s.focus.youtube_allow_watch_later,
-                                        ));
+                                            self.is_domain_blocked_for_native_redirect(
+                                                &native.domain,
+                                                now,
+                                            ),
+                                        )
+                                    {
+                                        signals.browser_relevant = None;
+                                    }
                                 } else {
                                     // A blank or unreadable page must never
                                     // inherit the previous allowed site.
@@ -4369,12 +4561,12 @@ impl Engine {
                             // stale heartbeat or background media never
                             // grants the exemption.
                             signals.lecture_playing = crate::attention::verified_lecture(
-                                browser.media_playing,
-                                browser.activity_fresh,
-                                browser.browser_focused,
+                                active_browser.media_playing,
+                                active_browser.activity_fresh,
+                                active_browser.browser_focused,
                                 signals.browser_relevant,
                             );
-                            if sample.id != s.report.active_app {
+                            if !sample.system_ui && sample.id != s.report.active_app {
                                 s.report.active_app = sample.id.clone();
                                 s.report.event(
                                     now,
@@ -4775,6 +4967,32 @@ mod tests {
             compute_session_native_domains(&policy_domains, true, true, false);
         assert!(!doms.contains(&"youtube.com".to_string()));
         assert!(distraction_blocks.contains(&"youtube.com".to_string()));
+    }
+
+    #[test]
+    fn the_native_allowlist_always_keeps_the_extension_store_open() {
+        // An allowlist session must not seal off the Chrome Web Store: the
+        // extension is what lets the app see and sweep browser tabs, so
+        // blocking the store blocks the only way to get it back.
+        let (doms, distraction_blocks) =
+            compute_session_native_domains(&["github.com".to_string()], true, false, false);
+        for host in crate::focus::extension_store_hosts() {
+            // The native policy normalizes, so `www.gstatic.com` lands as
+            // `gstatic.com`: an asset CDN the store cannot render without,
+            // not a destination a user browses past.
+            let norm = crate::dns_proxy::normalize_domain(&host);
+            assert!(doms.contains(&norm), "allowlist is missing {norm}");
+            assert!(
+                !distraction_blocks.contains(&norm),
+                "{norm} must never be a distraction block"
+            );
+        }
+        // A blocklist session needs no carve-out: the store is open because
+        // the user did not list it, and putting it in their own list still
+        // blocks it. So nothing is force-added to the native block here.
+        let (block_doms, _) =
+            compute_session_native_domains(&["instagram.com".to_string()], false, false, false);
+        assert!(!block_doms.contains(&"chromewebstore.google.com".to_string()));
     }
     /// Client UUID + browser report used by the network tests' fake extension.
     const TEST_CLIENT: &str = "11111111-1111-1111-1111-111111111111";
@@ -7505,6 +7723,7 @@ mod tests {
             title: String::new(),
             display_asleep: false,
             screen_locked: false,
+            system_ui: false,
         }
     }
 
@@ -7533,7 +7752,9 @@ mod tests {
         std::fs::write(data.join("background-heartbeat"), b"x").unwrap();
         assert!(!crate::background::desktop_alive(data));
         assert!(crate::background::tracker_alive(data));
-        assert!(!crate::tray::lock_held(data));
+        // There is no separate tray process any more (see `crate::tray`), so
+        // "no GUI and no tray" is simply "no desktop heartbeat": this is
+        // exactly the headless state the engine must still record in.
         let now = clock::now();
         // Website interval: Chrome foreground, fresh focused domain.
         assert!(engine
@@ -7692,7 +7913,8 @@ mod tests {
         assert!(engine.owns_engine_lock());
         assert!(!crate::background::desktop_alive(data));
         assert!(!crate::background::tracker_alive(data));
-        assert!(!crate::tray::lock_held(data));
+        // No desktop heartbeat and no tray process: the fully headless state
+        // a schedule must still start from.
         engine.data.schedules.push(upcoming_schedule(0));
         engine.tick().unwrap();
         assert_eq!(engine.data.sessions.len(), 1);
@@ -8622,6 +8844,108 @@ mod tests {
     }
 
     #[test]
+    fn an_allowlist_session_never_seals_off_the_extension_store() {
+        // The dead end this closes: "block all websites" used to block the
+        // Chrome Web Store too, so a user whose extension went missing got
+        // a page telling them to install it, on a route the session blocked.
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(&dir.path().join("store-carveout.sqlite")).unwrap();
+        let now = crate::clock::now();
+        let created = engine
+            .execute(Action::CreateSession {
+                title: "Block everything".into(),
+                minutes: 30,
+                allow_pause: true,
+                focus: crate::focus::FocusConfig {
+                    mode: crate::focus::Mode::Standard,
+                    browser_app: "com.google.Chrome".into(),
+                    website_blocking: WebsiteBlocking::Allowlist,
+                    domains: vec!["github.com".into()],
+                    ..Default::default()
+                },
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let sid = created.sessions.last().unwrap().id.clone();
+        if let Some(s) = engine.data.sessions.iter_mut().find(|s| s.id == sid) {
+            s.status = Status::Running;
+        }
+        // Everything the user needs to reconnect stays open, on any path.
+        for open in [
+            "chromewebstore.google.com",
+            "chrome.google.com",
+            "clients2.google.com",
+            "clients2.googleusercontent.com",
+            "chromewebstore.googleapis.com",
+            "update.googleapis.com",
+            "accounts.google.com",
+            "www.gstatic.com",
+            "fonts.gstatic.com",
+            "fonts.googleapis.com",
+            "apis.google.com",
+            "lh3.googleusercontent.com",
+        ] {
+            assert!(
+                !engine.is_domain_blocked_for_native_redirect(open, now),
+                "{open} must stay reachable, or the store cannot be reached"
+            );
+        }
+        // The rest of Google and every other site keep blocking. The
+        // carve-out names exact hosts, never google.com or
+        // googleusercontent.com, so nothing here leaks back in.
+        for shut in [
+            "mail.google.com",
+            "docs.google.com",
+            "drive.google.com",
+            "calendar.google.com",
+            "meet.google.com",
+            "news.google.com",
+            "images.google.com",
+            "translate.google.com",
+            "gemini.google.com",
+            "youtube.com",
+            "www.youtube.com",
+            "play.google.com",
+            "doc.googleusercontent.com",
+            "chatgpt.com",
+            "instagram.com",
+        ] {
+            assert!(
+                engine.is_domain_blocked_for_native_redirect(shut, now),
+                "{shut} is not part of the carve-out"
+            );
+        }
+        // Frozen says the same thing: no session may seal off its own
+        // control plane.
+        engine.execute(Action::SetPower { enabled: false }).unwrap();
+        engine
+            .execute(Action::CreateSession {
+                title: "Frozen".into(),
+                minutes: 30,
+                allow_pause: true,
+                focus: frozen_focus(),
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let fid = engine
+            .data
+            .sessions
+            .iter()
+            .find(|s| s.title == "Frozen")
+            .unwrap()
+            .id
+            .clone();
+        if let Some(s) = engine.data.sessions.iter_mut().find(|s| s.id == fid) {
+            s.status = Status::Running;
+        }
+        engine.execute(Action::SetPower { enabled: true }).unwrap();
+        assert!(!engine.is_domain_blocked_for_native_redirect("chromewebstore.google.com", now));
+        assert!(engine.is_domain_blocked_for_native_redirect("instagram.com", now));
+    }
+
+    #[test]
     fn blocked_site_notification_text_and_cooldown() {
         let dir = tempfile::tempdir().unwrap();
         let mut engine = Engine::open(&dir.path().join("blocked-site-notify.sqlite")).unwrap();
@@ -8858,5 +9182,345 @@ mod tests {
         }
         assert!(engine.is_domain_blocked_for_native_redirect("google.com", now));
         assert!(engine.is_domain_blocked_for_native_redirect("www.google.com", now));
+    }
+
+    #[test]
+    fn every_search_engine_stays_reachable_in_an_allowlist_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(&dir.path().join("search-allowlist.sqlite")).unwrap();
+        let now = clock::now();
+        let created = engine
+            .execute(Action::CreateSession {
+                title: "Deep work".into(),
+                minutes: 30,
+                allow_pause: true,
+                focus: crate::focus::FocusConfig {
+                    mode: crate::focus::Mode::Strict,
+                    browser_app: "com.google.Chrome".into(),
+                    website_blocking: WebsiteBlocking::Allowlist,
+                    domains: vec!["github.com".into(), "web.whatsapp.com".into()],
+                    ..Default::default()
+                },
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let sid = created.sessions.last().unwrap().id.clone();
+        if let Some(s) = engine.data.sessions.iter_mut().find(|s| s.id == sid) {
+            s.status = Status::Running;
+        }
+        // The reported bug: searching for "github" lands on the browser's
+        // search engine, which is not a destination website, so it must
+        // neither block nor take over the tab — in Brave (search.brave.com),
+        // in Comet (perplexity.ai, its new-tab page), and for every other
+        // engine.
+        for domain in [
+            "www.google.com",
+            "www.google.co.in",
+            "search.brave.com",
+            "duckduckgo.com",
+            "html.duckduckgo.com",
+            "lite.duckduckgo.com",
+            "www.bing.com",
+            "www.startpage.com",
+            "www.ecosia.org",
+            "www.mojeek.com",
+            "www.qwant.com",
+            "www.perplexity.ai",
+        ] {
+            assert!(
+                !engine.is_domain_blocked_for_native_redirect(domain, now),
+                "{domain} must stay reachable"
+            );
+            // And time spent searching counts as relevant work, exactly as
+            // google.com always did.
+            assert!(
+                browser_domain_relevant_with_exceptions(
+                    &crate::focus::Mode::Strict,
+                    &WebsiteBlocking::Allowlist,
+                    &["github.com".to_string()],
+                    &[],
+                    domain,
+                    false,
+                    false,
+                ),
+                "{domain} must count as relevant"
+            );
+        }
+        // A different product of the same vendor is not a search engine.
+        for domain in ["mail.google.com", "docs.google.com", "drive.google.com"] {
+            assert!(
+                engine.is_domain_blocked_for_native_redirect(domain, now),
+                "{domain} must stay blocked"
+            );
+        }
+        // The destination website itself keeps blocking.
+        assert!(engine.is_domain_blocked_for_native_redirect("instagram.com", now));
+        // An explicit block wins: a site lock on the engine blocks it even
+        // in an allowlist session.
+        engine.data.app_locks.push(crate::applocks::AppLock {
+            id: "lock-duck".into(),
+            title: "DuckDuckGo".into(),
+            kind: crate::allowances::TargetKind::Site,
+            target: "duckduckgo.com".into(),
+            rule: crate::applocks::LockRule::Timed {
+                ends_at_ms: now + 120_000,
+            },
+            enabled: true,
+            strict: false,
+            created_at: now,
+        });
+        assert!(engine.is_domain_blocked_for_native_redirect("duckduckgo.com", now));
+    }
+
+    #[test]
+    fn attention_session_starts_with_none_deadline_until_focused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(&dir.path().join("start-deadline.sqlite")).unwrap();
+        engine.set_native_for_test(true);
+        let focus = crate::focus::FocusConfig {
+            activity_consent: true,
+            attention: crate::attention::Policy {
+                enabled: true,
+                verification: "activity_only".into(),
+                work_apps: vec!["com.brave.Browser".into()],
+                ..Default::default()
+            },
+            website_blocking: WebsiteBlocking::Allowlist,
+            browser_app: "com.brave.Browser".into(),
+            domains: vec!["github.com".into()],
+            ..Default::default()
+        };
+        let created = engine
+            .execute(Action::CreateSession {
+                title: "Focused work".into(),
+                minutes: 1,
+                allow_pause: true,
+                focus,
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let sid = created.sessions.last().unwrap().id.clone();
+        let started = engine.execute(Action::StartSession { id: sid }).unwrap();
+        let live = started.sessions.last().unwrap();
+        assert_eq!(live.status, Status::Running);
+        assert_eq!(live.remaining_ms, 60_000);
+        // Attention-gated sessions must not pre-set a running wall-clock deadline before
+        // an approved app/website sample confirms focus; otherwise the countdown ticks down
+        // briefly and then jumps back to 01:00 on the first tick.
+        assert_eq!(live.deadline_ms, None);
+    }
+
+    #[test]
+    fn timer_browser_relevance_pauses_on_search_engines_and_unchosen_sites() {
+        let chosen = vec![
+            "github.com".to_string(),
+            "whatsapp.com".to_string(),
+            "youtube.com".to_string(),
+        ];
+        // Chosen websites count for the timer in Allowlist mode.
+        for site in ["github.com", "web.whatsapp.com", "www.youtube.com"] {
+            assert!(
+                timer_browser_domain_relevant(
+                    &Mode::Standard,
+                    &WebsiteBlocking::Allowlist,
+                    &chosen,
+                    &[],
+                    site,
+                    false,
+                    false,
+                ),
+                "{site} should run the focus timer"
+            );
+        }
+        // Search engines and Comet's new-tab page pause the timer unless explicitly chosen.
+        for search in [
+            "google.com",
+            "www.google.com",
+            "www.google.co.in",
+            "www.bing.com",
+            "duckduckgo.com",
+            "search.brave.com",
+            "www.perplexity.ai",
+            "instagram.com",
+        ] {
+            assert!(
+                !timer_browser_domain_relevant(
+                    &Mode::Standard,
+                    &WebsiteBlocking::Allowlist,
+                    &chosen,
+                    &[],
+                    search,
+                    false,
+                    false,
+                ),
+                "{search} should pause the focus timer"
+            );
+            assert!(
+                !timer_browser_domain_relevant(
+                    &Mode::Standard,
+                    &WebsiteBlocking::Blocklist,
+                    &["instagram.com".to_string()],
+                    &[],
+                    search,
+                    false,
+                    false,
+                ),
+                "{search} should also pause the timer in blocklist mode unless excepted"
+            );
+        }
+        // Explicitly allowing or excepting a search host lets it count.
+        assert!(timer_browser_domain_relevant(
+            &Mode::Standard,
+            &WebsiteBlocking::Allowlist,
+            &["google.com".to_string()],
+            &[],
+            "www.google.com",
+            false,
+            false,
+        ));
+        assert!(timer_browser_domain_relevant(
+            &Mode::Standard,
+            &WebsiteBlocking::Blocklist,
+            &["instagram.com".to_string()],
+            &["google.com".to_string()],
+            "www.google.com",
+            false,
+            false,
+        ));
+    }
+
+    #[test]
+    fn the_extension_store_never_runs_and_never_distracts_the_timer() {
+        // In an allowlist-shaped session the store must not credit focus
+        // time: it is where the user goes to fix the session, not work.
+        for site in [
+            "chromewebstore.google.com",
+            "clients2.google.com",
+            "www.gstatic.com",
+        ] {
+            assert!(
+                !timer_browser_domain_relevant(
+                    &Mode::Standard,
+                    &WebsiteBlocking::Allowlist,
+                    &["github.com".to_string()],
+                    &[],
+                    site,
+                    false,
+                    false,
+                ),
+                "{site} must not run the focus timer"
+            );
+        }
+        // And it must not be charged as distraction either. The tick code
+        // turns this into an unset `browser_relevant`, which classify()
+        // resolves to State::Unknown: the clock sits still, as if the user
+        // were on a blank tab. This is what covers blocklist mode, where an
+        // unlisted site otherwise reads as focused work.
+        for site in [
+            "chromewebstore.google.com",
+            "chrome.google.com",
+            "update.googleapis.com",
+        ] {
+            assert!(
+                extension_store_pauses_timer(&["github.com".to_string()], site),
+                "{site} must pause the timer"
+            );
+        }
+        // Not the store, and the store when the session named it itself:
+        // then the user's own rule decides and the timer keeps running.
+        assert!(!extension_store_pauses_timer(
+            &["github.com".to_string()],
+            "github.com"
+        ));
+        assert!(!extension_store_pauses_timer(
+            &["instagram.com".to_string()],
+            "mail.google.com"
+        ));
+        assert!(!extension_store_pauses_timer(
+            &["chromewebstore.google.com".to_string()],
+            "chromewebstore.google.com"
+        ));
+    }
+
+    #[test]
+    fn search_engines_pause_the_timer_unless_chosen_or_blocked() {
+        let allow_focus = crate::focus::FocusConfig {
+            website_blocking: WebsiteBlocking::Allowlist,
+            domains: vec!["github.com".into(), "whatsapp.com".into()],
+            ..Default::default()
+        };
+        for site in [
+            "www.google.com",
+            "google.com",
+            "www.google.co.in",
+            "www.perplexity.ai",
+            "duckduckgo.com",
+            "search.brave.com",
+        ] {
+            assert!(
+                search_engine_pauses_timer(&allow_focus, &allow_focus.domains, site, false),
+                "{site} must pause the timer rather than charging distraction"
+            );
+            // When explicitly blocked (e.g. site lock, adult overlay, or blocklist), it stays distracted.
+            assert!(
+                !search_engine_pauses_timer(&allow_focus, &allow_focus.domains, site, true),
+                "explicitly blocked {site} must not pause"
+            );
+        }
+        // Non-search sites never pause as search engines.
+        assert!(!search_engine_pauses_timer(
+            &allow_focus,
+            &allow_focus.domains,
+            "instagram.com",
+            false
+        ));
+        assert!(!search_engine_pauses_timer(
+            &allow_focus,
+            &allow_focus.domains,
+            "github.com",
+            false
+        ));
+
+        // Explicitly chosen search engine runs the timer instead of pausing.
+        let chosen_google = crate::focus::FocusConfig {
+            website_blocking: WebsiteBlocking::Allowlist,
+            domains: vec!["github.com".into(), "google.com".into()],
+            ..Default::default()
+        };
+        assert!(!search_engine_pauses_timer(
+            &chosen_google,
+            &chosen_google.domains,
+            "www.google.com",
+            false
+        ));
+
+        // Offline mode leaves google.com handling unchanged.
+        let offline = crate::focus::FocusConfig {
+            general_internet: false,
+            ..allow_focus
+        };
+        assert!(!search_engine_pauses_timer(
+            &offline,
+            &offline.domains,
+            "www.google.com",
+            false
+        ));
+
+        // Verify classify() pauses as State::Unknown (not State::Distracted) when browser_relevant is None.
+        let (state, _) = crate::attention::classify(
+            &chosen_google,
+            &crate::attention::Signals {
+                activity_available: true,
+                approved_app: true,
+                idle_ms: 0,
+                browser_relevant: None,
+                browser_required: true,
+                camera_status: String::new(),
+                lecture_playing: false,
+            },
+        );
+        assert_eq!(state, State::Unknown);
     }
 }

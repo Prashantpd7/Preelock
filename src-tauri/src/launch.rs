@@ -1,30 +1,27 @@
 //! Process-mode dispatch for the Preelock executable (M7).
 //!
-//! One binary runs in five modes: the GUI, `--background`, `--tray`,
-//! `--attention`, and the step-15 CLI. Which mode runs is decided by
-//! the arguments — except in the MSIX (Store) build, where the
-//! background also runs as a second copy of the same binary named
-//! `PreelockBackground.exe` (see `platform::packaging` and
-//! `windows/msix/AppxManifest.xml.template`): its `startupTask`
-//! launches that copy with no arguments, and `main.rs` used to decide
-//! the mode from the executable name *before* looking at the
-//! arguments. That order broke the tray in the packaged build: the
-//! background process spawns the tray as `<current exe> --tray`, so
-//! under MSIX that was `PreelockBackground.exe --tray`, which the old
-//! dispatch sent to `background::run()` — where it exited silently
-//! on the already-held `background.lock` and no tray icon ever
-//! appeared. The tray's timer click had the same fault in reverse:
-//! it relaunched `<current exe>` with no arguments, which under MSIX
-//! is the background executable, not the GUI.
+//! One binary runs in four modes: the GUI, `--background`, `--attention`,
+//! and the step-15 CLI. Which mode runs is decided by the arguments —
+//! except in the MSIX (Store) build, where the background also runs as a
+//! second copy of the same binary named `PreelockBackground.exe` (see
+//! `platform::packaging` and `windows/msix/AppxManifest.xml.template`): its
+//! `startupTask` launches that copy with no arguments, and `main.rs` used to
+//! decide the mode from the executable name *before* looking at the
+//! arguments. That order sent `PreelockBackground.exe --status` into the
+//! background instead of the CLI, and a bare GUI launch of the background
+//! copy into the GUI instead of the background.
 //!
 //! The rule here, applied by `main.rs` and nowhere else, is:
-//! explicit arguments always win over the executable name. `--tray`
-//! (and `--attention`) are honoured no matter which copy of the
-//! binary runs, and only a bare launch of the background copy —
-//! exactly what the MSIX `startupTask` does — runs the background.
-//! `gui_executable` resolves the GUI copy for spawns that must open
-//! the GUI (tray spawn / tray timer click), so those paths work from
-//! either copy.
+//! explicit arguments always win over the executable name, and only a bare
+//! launch of the background copy — exactly what the MSIX `startupTask` does
+//! — runs the background.
+//! `gui_executable` resolves the GUI copy for the spawns that must open the
+//! GUI, so those paths work from either copy.
+//!
+//! There is no `--tray` mode any more. A second menu-bar process cannot
+//! exist without creating a second LaunchServices application identity for
+//! this bundle, and that second identity is what produced the duplicate,
+//! unquittable Dock icons; see the module documentation in `crate::tray`.
 
 use crate::platform::packaging;
 use std::path::{Path, PathBuf};
@@ -36,11 +33,10 @@ pub enum LaunchMode {
     Attention,
     /// `--background`, or a bare launch of `PreelockBackground.exe`.
     Background,
-    /// `--tray`: the persistent tray process.
-    Tray,
     /// A step-15 CLI invocation (`--status`, `--start`, ...).
     Cli,
-    /// Anything else: the GUI.
+    /// Anything else: the GUI. This is the only mode allowed to own the
+    /// bundle's application identity.
     Gui,
 }
 
@@ -49,35 +45,33 @@ pub enum LaunchMode {
 ///
 /// Precedence is deliberate and pinned by the tests below:
 /// `--attention` first (the agent must never be mistaken for
-/// anything else), then `--tray`, then the CLI, then the background
-/// (explicit `--background` flag, or a bare launch of the dedicated
-/// background copy), then the GUI. In particular every explicit
-/// argument beats the background executable name:
-/// `PreelockBackground.exe --tray` is a tray process and
-/// `PreelockBackground.exe --status` is a CLI invocation, not a
-/// second background — the copy only runs the background when
-/// launched bare, which is exactly what the MSIX `startupTask` does.
+/// anything else), then the CLI, then the background (explicit
+/// `--background` flag, or a **bare** launch of the dedicated background
+/// copy), then the GUI.
+///
+/// The stem rule only ever applies to a launch with no arguments, which is
+/// exactly what the MSIX `startupTask` does. An argument always wins, so a
+/// retired or unknown argument can never start a second background engine:
+/// `PreelockBackground.exe --tray` used to fall through to
+/// `background::run()` and race the live engine for `background.lock`.
 pub fn launch_mode(exe_stem: &str, args: &[String]) -> LaunchMode {
     if args.iter().any(|arg| arg == "--attention") {
         return LaunchMode::Attention;
     }
-    if crate::tray::is_invocation(args) {
-        return LaunchMode::Tray;
-    }
     if crate::cli::is_cli_invocation(args) {
         return LaunchMode::Cli;
     }
-    if crate::background::is_invocation(args)
-        || exe_stem.eq_ignore_ascii_case(packaging::BACKGROUND_EXE_STEM)
-    {
+    if crate::background::is_invocation(args) {
+        return LaunchMode::Background;
+    }
+    if args.is_empty() && exe_stem.eq_ignore_ascii_case(packaging::BACKGROUND_EXE_STEM) {
         return LaunchMode::Background;
     }
     LaunchMode::Gui
 }
 
 /// The executable that opens the GUI, for spawns that must show the
-/// GUI (the tray process itself, and the tray timer click that
-/// reopens the GUI).
+/// GUI (the supervisor's active-session relaunch).
 ///
 /// The MSIX background copy (`PreelockBackground.exe`) sits next to
 /// the GUI copy (`Preelock.exe`) in the package; launching it bare
@@ -128,23 +122,11 @@ mod tests {
             LaunchMode::Background
         );
         assert_eq!(
-            launch_mode("preelock", &args(&["--tray"])),
-            LaunchMode::Tray
-        );
-        // M7: --tray beats the background executable name. This is
-        // the case that used to send the MSIX tray spawn into
-        // background::run(), where it died silently on the lock.
-        assert_eq!(
-            launch_mode("preelockbackground", &args(&["--tray"])),
-            LaunchMode::Tray
-        );
-        // --attention beats everything, including --tray.
-        assert_eq!(
-            launch_mode("preelockbackground", &args(&["--attention", "--tray"])),
+            launch_mode("preelock", &args(&["--attention"])),
             LaunchMode::Attention
         );
         assert_eq!(
-            launch_mode("preelock", &args(&["--attention"])),
+            launch_mode("preelockbackground", &args(&["--attention"])),
             LaunchMode::Attention
         );
         // CLI from either copy; unknown flags are launcher
@@ -167,6 +149,52 @@ mod tests {
             launch_mode("PreelockBackground", &args(&[])),
             LaunchMode::Background
         );
+    }
+
+    /// The removed `--tray` process must never come back as a mode. A second
+    /// menu-bar process of this bundle is a second LaunchServices application
+    /// identity, which is what produced the duplicate, unquittable Dock icons
+    /// and the permanent `-600 procNotFound` on `open -a` after a Force Quit.
+    /// Pinning its absence here turns that regression into a test failure
+    /// instead of a bug report.
+    #[test]
+    fn there_is_no_second_tray_process_mode() {
+        for stem in ["preelock", "preelockbackground"] {
+            // `--tray` is not a recognised argument, so it must never reach
+            // the background, the agent or the CLI. The background case was
+            // a real defect: `PreelockBackground.exe --tray` fell through to
+            // `background::run()` and raced the live engine for its lock.
+            let mode = launch_mode(stem, &args(&["--tray"]));
+            assert_ne!(mode, LaunchMode::Background, "`--tray` ran the background");
+            assert_ne!(mode, LaunchMode::Attention, "`--tray` ran the agent");
+            assert_ne!(mode, LaunchMode::Cli, "`--tray` ran the CLI");
+            // It is an unknown launcher argument, so it opens the GUI — the
+            // one process allowed to own the bundle identity, and `GuiLock`
+            // keeps it single even if an old caller still passes `--tray`.
+            assert_eq!(mode, LaunchMode::Gui, "`--tray` on `{stem}`");
+        }
+    }
+
+    /// Only a launch with no arguments at all may be routed to the
+    /// background by the executable name. This is what keeps any retired or
+    /// mistyped argument from starting a second engine.
+    #[test]
+    fn the_background_stem_needs_a_bare_launch() {
+        assert_eq!(
+            launch_mode("preelockbackground", &args(&[])),
+            LaunchMode::Background
+        );
+        assert_eq!(
+            launch_mode("preelockbackground", &args(&["--background"])),
+            LaunchMode::Background
+        );
+        for arg in ["--tray", "--unknown-flag", "--open-gui"] {
+            assert_ne!(
+                launch_mode("preelockbackground", &args(&[arg])),
+                LaunchMode::Background,
+                "`{arg}` must not start a second background engine"
+            );
+        }
     }
 
     #[test]

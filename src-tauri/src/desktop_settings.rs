@@ -15,6 +15,15 @@ mod mac {
             title: *const c_char,
             body: *const c_char,
         );
+        fn preelock_notify_ctx_wait(
+            identifier: *const c_char,
+            kind: *const c_char,
+            title: *const c_char,
+            body: *const c_char,
+            timeout_ms: i32,
+            error_out: *mut c_char,
+            error_cap: i32,
+        ) -> i32;
         fn preelock_sound(volume: f32);
         fn preelock_file_panel(save: i32, filename: *const c_char) -> *mut c_char;
         fn preelock_free(p: *mut c_char);
@@ -74,6 +83,44 @@ mod mac {
     pub fn notify(title: &str, body: &str) {
         notify_kind("general", title, body);
     }
+    /// Post a notification and report whether the notification centre accepted
+    /// it. Only for short-lived processes (the CLI): a plain `notify` from a
+    /// process that exits immediately is dropped by `usernoted`, because it
+    /// validates the sender by pid after the call already returned.
+    pub fn notify_checked(kind: &str, title: &str, body: &str) -> Result<(), String> {
+        let identifier = super::stable_notification_id(kind, title, body);
+        let identifier = CString::new(identifier).unwrap_or_default();
+        let kind = CString::new(kind).unwrap_or_default();
+        let (t, b) = (CString::new(title), CString::new(body));
+        let (t, b) = (t.map_err(|e| e.to_string())?, b.map_err(|e| e.to_string())?);
+        let mut buffer = [0_u8; 256];
+        let status = unsafe {
+            preelock_notify_ctx_wait(
+                identifier.as_ptr(),
+                kind.as_ptr(),
+                t.as_ptr(),
+                b.as_ptr(),
+                2500,
+                buffer.as_mut_ptr().cast::<std::os::raw::c_char>(),
+                buffer.len() as i32,
+            )
+        };
+        match status {
+            // -2: unbundled development build, delivered through osascript.
+            0 | -2 => Ok(()),
+            1 => Err(format!(
+                "the notification centre rejected it: {}",
+                CStr::from_bytes_until_nul(&buffer)
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| "no detail".into())
+            )),
+            _ => Err(
+                "the notification centre never answered — check that Preelock is \
+                 allowed to send notifications in System Settings → Notifications"
+                    .into(),
+            ),
+        }
+    }
     /// Post a notification with a non-sensitive kind (`reminder`, `warning`,
     /// `general`). The kind and a stable identifier travel with the request so a
     /// click that cold-launches the GUI can be understood without logging the
@@ -128,6 +175,9 @@ mod other {
     }
     pub fn notify(_: &str, _: &str) {}
     pub fn notify_kind(_: &str, _: &str, _: &str) {}
+    pub fn notify_checked(_: &str, _: &str, _: &str) -> Result<(), String> {
+        Ok(())
+    }
     pub fn sound(_: u32) {}
     pub fn file(_: bool, _: &str) -> Result<String, String> {
         Err("File tools are available on Mac only.".into())

@@ -382,6 +382,47 @@ impl IpcClient {
             .map_err(|e| e.to_string())
     }
 
+    /// How long a quit / close decision may wait for the engine. Comfortably
+    /// longer than a healthy tick-to-tick round trip, short enough that the
+    /// user always gets an answer to Cmd+Q in well under a second.
+    pub const QUIT_PROBE_BUDGET: Duration = Duration::from_millis(600);
+
+    /// `ping` with a strict time budget and no self-heal. On timeout the
+    /// caller falls back to the durable store/checkpoint, exactly as it does
+    /// when the engine is gone: a slow engine must never be able to hold the
+    /// GUI's quit path open.
+    pub fn ping_for_quit(&self) -> Result<PingInfo, String> {
+        let ep = read_endpoint(&self.data_dir.join(ENDPOINT_FILE))
+            .ok_or_else(|| "Background engine IPC endpoint is not available.".to_string())?;
+        let resp = send_http_rpc_bounded(
+            &ep,
+            &IpcRequest::Ping,
+            Self::QUIT_PROBE_BUDGET,
+            Self::QUIT_PROBE_BUDGET,
+        )?;
+        if !resp.ok {
+            return Err(resp.error.unwrap_or_else(|| "Ping failed.".into()));
+        }
+        serde_json::from_value(resp.payload.unwrap_or(serde_json::Value::Null))
+            .map_err(|e| e.to_string())
+    }
+
+    /// `ui_exiting` with a strict time budget. Best-effort either way: the
+    /// supervisor also notices a released `gui.lock`, so a timeout here only
+    /// delays handover, it cannot lose a session.
+    pub fn ui_exiting_for_quit(&self) {
+        if let Some(ep) = read_endpoint(&self.data_dir.join(ENDPOINT_FILE)) {
+            let _ = send_http_rpc_bounded(
+                &ep,
+                &IpcRequest::UiExiting {
+                    pid: std::process::id(),
+                },
+                Self::QUIT_PROBE_BUDGET,
+                Self::QUIT_PROBE_BUDGET,
+            );
+        }
+    }
+
     pub fn ui_heartbeat(&self) -> Result<PingInfo, String> {
         self.call_typed(&IpcRequest::UiHeartbeat {
             pid: std::process::id(),
@@ -483,13 +524,27 @@ impl IpcClient {
 }
 
 fn send_http_rpc(endpoint: &Endpoint, req: &IpcRequest) -> Result<IpcResponse, String> {
+    send_http_rpc_bounded(endpoint, req, CONNECT_TIMEOUT, IO_TIMEOUT)
+}
+
+/// The same request with an explicit budget. Used by the quit and
+/// window-close paths, where the answer decides whether the user is allowed
+/// to close the app: with the normal 15 s read timeout a busy or wedged
+/// engine turned Cmd+Q / Alt+F4 into something that looked exactly like a
+/// hung application, which is what pushed users to Force Quit.
+fn send_http_rpc_bounded(
+    endpoint: &Endpoint,
+    req: &IpcRequest,
+    connect: Duration,
+    io: Duration,
+) -> Result<IpcResponse, String> {
     let addr: SocketAddr = format!("127.0.0.1:{}", endpoint.port)
         .parse()
         .map_err(|e: std::net::AddrParseError| e.to_string())?;
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+    let mut stream = TcpStream::connect_timeout(&addr, connect)
         .map_err(|e| format!("Could not connect to background engine: {e}"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(io));
+    let _ = stream.set_write_timeout(Some(io));
     let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     let header = format!(
         "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

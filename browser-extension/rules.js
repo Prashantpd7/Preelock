@@ -177,6 +177,166 @@ export function searchQueryBlocked(keywords, query) {
   const q = String(query || '').toLowerCase();
   return (keywords || []).some((k) => k && q.includes(String(k).toLowerCase()));
 }
+// ---- Search surfaces that stay reachable in an allowlist session.
+// Mirrors Rust focus.rs GOOGLE_SEARCH_HOSTS + SEARCH_ENGINES exactly — keep
+// the two in sync. A session that allows only github.com and WhatsApp must
+// still let the user search for "github" from the address bar: that
+// navigation lands on a search engine, which is not the destination website.
+// `routes` are the engine's results pages; the root path is the engine's own
+// search box and always qualifies. Only the canonical host and its `www.`
+// form count, so `mail.google.com` (Gmail) and `docs.google.com` are not
+// search surfaces. The Rust layers that only ever see a hostname (the DNS
+// policy, the tab redirect, notifications) use the host list; the layers
+// that see a path (this file, the AppleScript tab sweep) use host + route.
+const GOOGLE_SEARCH_HOSTS = [
+  'google.com',
+  'google.co.in',
+  'google.co.uk',
+  'google.de',
+  'google.fr',
+  'google.ca',
+  'google.com.au',
+  'google.co.jp',
+  'google.co.kr',
+  'google.com.br',
+  'google.com.mx',
+  'google.com.tr',
+  'google.com.sg',
+  'google.com.my',
+  'google.com.pk',
+  'google.com.bd',
+  'google.co.za',
+  'google.co.nz',
+  'google.ie',
+  'google.es',
+  'google.it',
+  'google.nl',
+  'google.pl',
+  'google.se',
+  'google.no',
+  'google.fi',
+  'google.dk',
+  'google.in',
+];
+const DUCKDUCKGO_ROUTES = ['/html', '/lite', '/search'];
+const SEARCH_SURFACES = [
+  ...GOOGLE_SEARCH_HOSTS.map((host) => ({
+    host,
+    routes: ['/search', '/webhp'],
+  })),
+  { host: 'bing.com', routes: ['/search'] },
+  { host: 'duckduckgo.com', routes: DUCKDUCKGO_ROUTES },
+  // DuckDuckGo's no-JS endpoints live on their own hosts.
+  { host: 'html.duckduckgo.com', routes: DUCKDUCKGO_ROUTES },
+  { host: 'lite.duckduckgo.com', routes: DUCKDUCKGO_ROUTES },
+  // Brave's own engine: the address-bar default in Brave itself.
+  {
+    host: 'search.brave.com',
+    routes: ['/search', '/images', '/news', '/videos'],
+  },
+  { host: 'ecosia.org', routes: ['/search'] },
+  { host: 'startpage.com', routes: ['/sp/search', '/sp/result'] },
+  { host: 'mojeek.com', routes: ['/search'] },
+  { host: 'qwant.com', routes: ['/search'] },
+  // Perplexity is Comet's new-tab page and its address-bar engine, so a
+  // Comet user's search box lives here. Only the box and `/search` qualify:
+  // the rest of the site (library, threads, account) stays subject to the
+  // session like any other website.
+  { host: 'perplexity.ai', routes: ['/search'] },
+];
+// The surface entry for a hostname, or null. Canonical form or `www.` form
+// only — never another subdomain.
+function searchSurfaceEntry(hostname) {
+  const host = String(hostname || '')
+    .toLowerCase()
+    .replace(/\.$/, '');
+  const bare = host.startsWith('www.') ? host.slice(4) : host;
+  return SEARCH_SURFACES.find((engine) => engine.host === bare) || null;
+}
+// Whether a full URL is a search engine's box or one of its results routes.
+export function isSearchSurfaceUrl(urlString) {
+  let url;
+  try {
+    url = new URL(urlString || '');
+  } catch {
+    return false;
+  }
+  if (!/^https?:$/.test(url.protocol)) return false;
+  const engine = searchSurfaceEntry(url.hostname);
+  if (!engine) return false;
+  const path = url.pathname.toLowerCase();
+  if (path === '/' || path === '') return true;
+  return engine.routes.some(
+    (route) => path === route || path.startsWith(route + '/'),
+  );
+}
+// DNR patterns for the same surfaces, grouped so one policy adds nine rules
+// instead of one per engine: the box rule (root path) for every engine, then
+// one rule per distinct results route. `www.` and the bare host only,
+// exactly like isSearchSurfaceUrl.
+function searchSurfacePatterns() {
+  const routes = new Map();
+  for (const engine of SEARCH_SURFACES) {
+    for (const route of engine.routes) {
+      const seen = routes.get(route) || [];
+      seen.push(escapeRegExp(engine.host));
+      routes.set(route, seen);
+    }
+  }
+  const all = SEARCH_SURFACES.map((engine) => escapeRegExp(engine.host)).join(
+    '|',
+  );
+  const out = [`^https?://(?:www\\.)?(?:${all})(?::\\d+)?/(?:[?#].*)?$`];
+  for (const [route, hosts] of routes) {
+    out.push(
+      `^https?://(?:www\\.)?(?:${hosts.join('|')})(?::\\d+)?${escapeRegExp(route)}(?:[/?#].*)?$`,
+    );
+  }
+  return out;
+}
+// ---- The Chrome Web Store, never blocked by a session.
+// Mirrors Rust focus.rs EXTENSION_STORE_HOSTS exactly - keep the two in
+// sync (pinned by the Rust test the_store_carve_out_matches_the_extension).
+// A session that blocks the store blocks the only way to (re)connect this
+// extension, and with no extension the app cannot see or sweep browser
+// tabs: the user lands on a blocked page telling them to install the thing
+// they need to install. Whole host, every path - the store is a
+// single-page app and its search, category and developer pages are all
+// routes to a listing.
+// The hosts past the store itself are what an install actually needs: the
+// CRX download and its blob CDN (clients2.google[usercontent].com), the
+// store's API host, Chrome's update ping, the Google sign-in page the
+// install requires, and the JS/CSS/image hosts the listing is built from
+// (gstatic, apis.google.com, lh3). Only these exact hosts - never
+// google.com or googleusercontent.com themselves, so Gmail, Docs, Drive,
+// YouTube and Gemini all stay subject to the session.
+// Analytics and ads are deliberately NOT included: the install completes
+// without them (verified against a live load of the Preelock listing).
+// A no-internet (offline) session still blocks everything, as above.
+export const EXTENSION_STORE_HOSTS = [
+  'chromewebstore.google.com',
+  'chrome.google.com',
+  'clients2.google.com',
+  'clients2.googleusercontent.com',
+  'chromewebstore.googleapis.com',
+  'update.googleapis.com',
+  'accounts.google.com',
+  'www.gstatic.com',
+  'fonts.gstatic.com',
+  'fonts.googleapis.com',
+  'apis.google.com',
+  'lh3.googleusercontent.com',
+];
+export function isExtensionStoreUrl(urlString) {
+  let url;
+  try {
+    url = new URL(urlString || '');
+  } catch {
+    return false;
+  }
+  if (!/^https?:$/.test(url.protocol)) return false;
+  return EXTENSION_STORE_HOSTS.includes(url.hostname.toLowerCase());
+}
 // ---- YouTube channel rules (step 3). Mirrors Rust focus.rs
 // (`normalize_youtube_channel`, `channel_key_from_path`) and
 // src/services/domains.ts (`cleanYouTubeChannel`) exactly — keep the
@@ -654,7 +814,10 @@ export function channelBlockReason(urlString, policy) {
 // 5. Keyword rules, then block rules: blocklist blocks on rule match;
 //    allowlist blocks anything not in the allowed list (exceptions are
 //    meaningless there, since the allowed list already defines what is
-//    open, so they are ignored in allowlist mode).
+//    open, so they are ignored in allowlist mode). Inside allowlist mode
+//    only, a search engine's own box and results routes are allowed after
+//    the keyword rules and before the allowlist: a session that allows a
+//    few sites must still let the user search (see SEARCH_SURFACES).
 // 6. Channel rules: a channel page or study-mode surface page the
 //    channel rules block is blocked. Watch pages are NOT decided
 //    here — their URLs carry no channel, so the youtube.js content
@@ -702,6 +865,19 @@ export function urlBlockedByPolicy(urlString, policy) {
   const found = searchPageQuery(urlString);
   if (found && searchQueryBlocked(policy.keywords || [], found.query))
     return true;
+  // A session that allows only some sites must still let the user search:
+  // the engine's box and results pages stay reachable. Allowlist-shaped
+  // policies only — in blocklist mode a search engine the session blocks
+  // stays blocked — and the adult overlay, an exhausted allowance and a site
+  // lock (`extra_blocked`) plus `search:` keyword rules were already
+  // decided above, so they still win.
+  if (policy.mode === 'allowlist' && isSearchSurfaceUrl(urlString))
+    return false;
+  // The Chrome Web Store stays reachable in an allowlist session. An
+  // exhausted allowance or site lock (`extra_blocked`) and a rule the user
+  // wrote for these hosts were decided above, so an explicit block wins.
+  if (policy.mode === 'allowlist' && isExtensionStoreUrl(urlString))
+    return false;
   const listed = domains.some((d) => ruleMatches(d, hostname, url.pathname));
   if (policy.mode === 'blocklist' && listed) return true;
   if (policy.mode === 'allowlist' && !listed) return true;
@@ -755,6 +931,12 @@ export function blockDetail(urlString, policy) {
   const found = searchPageQuery(urlString);
   if (found && searchQueryBlocked(policy.keywords || [], found.query))
     return { blocked: true, mechanism: 'keyword', rule: null };
+  // Same search allowance as urlBlockedByPolicy: the answer is "not
+  // blocked", so the blocked page never explains a search results page.
+  if (policy.mode === 'allowlist' && isSearchSurfaceUrl(urlString))
+    return { blocked: false };
+  if (policy.mode === 'allowlist' && isExtensionStoreUrl(urlString))
+    return { blocked: false };
   const domains = (policy.domains || []).map(String);
   const listed = domains.some((d) => ruleMatches(d, hostname, pathname));
   if (policy.mode === 'blocklist' && listed)
@@ -1233,6 +1415,21 @@ export function compileRules(policy) {
     }
   }
   if (policy.mode === 'allowlist') {
+    // The address bar must still be able to search: a search engine's own
+    // box and results routes are allowed at priority 2 — below the adult
+    // overlay and exhausted-allowance blocks at 3, so an explicit block
+    // still wins, and above the catch-all at 1. Mirrors urlBlockedByPolicy
+    // and Rust focus.rs (see SEARCH_SURFACES above).
+    for (const pattern of searchSurfacePatterns())
+      add('allow', { regexFilter: pattern, resourceTypes: navigation }, 2);
+    // The Chrome Web Store as a whole, at the same priority as the search
+    // surfaces: above the catch-all block (1), below an explicit block (3).
+    for (const storeHost of EXTENSION_STORE_HOSTS)
+      add(
+        'allow',
+        { requestDomains: [storeHost], resourceTypes: navigation },
+        2,
+      );
     for (const p of extra) add('block', domainCondition(p, navigation), 3);
   }
   rules.push({

@@ -128,4 +128,35 @@ describe('SessionConfirmDialog', () => {
       screen.queryByText('Connect browser before starting?'),
     ).not.toBeInTheDocument();
   });
+
+  it('shows the optional connect callout when unconnected and triggers onConnectBrowser on click', async () => {
+    const user = userEvent.setup();
+    const onConnectBrowser = vi.fn();
+    renderDialog({
+      browserConnected: false,
+      onConnectBrowser,
+    });
+    expect(
+      screen.getByText(
+        'Connect browser with extension for a better experience.',
+      ),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(onConnectBrowser).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides the optional connect callout once the browser is connected', () => {
+    renderDialog({
+      browserConnected: true,
+      onConnectBrowser: vi.fn(),
+    });
+    expect(
+      screen.queryByText(
+        'Connect browser with extension for a better experience.',
+      ),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Connect' }),
+    ).not.toBeInTheDocument();
+  });
 });

@@ -44,6 +44,10 @@ pub struct Attribution<'a> {
     pub display_asleep: bool,
     /// Whether the computer screen is locked.
     pub screen_locked: bool,
+    /// Whether the foreground process is an OS shell/overlay/helper
+    /// (Spotlight, Search, Notification Center, Start Menu, Lock screen,
+    /// XPC/UI agent, etc.) rather than a user application.
+    pub system_ui: bool,
 }
 
 /// The core mutual-exclusion accounting rule. Every interval is credited
@@ -94,12 +98,142 @@ pub fn site_target(domain: &str) -> &str {
     }
 }
 
-fn is_lock_screen_app(app_id: &str) -> bool {
-    if app_id.eq_ignore_ascii_case("com.apple.loginwindow") {
+/// OS system overlays, lock/login screens, search UIs, notification centers,
+/// and helper processes that are never real user applications and must never
+/// be recorded or displayed in Screen Time.
+pub fn is_non_app_system_id(app_id: &str) -> bool {
+    let trimmed = app_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mac_excluded = [
+        "com.apple.loginwindow",
+        "com.apple.spotlight",
+        "com.apple.notificationcenterui",
+        "com.apple.usernotificationcenter",
+        "com.apple.unmountassistantagent",
+        "com.apple.securityagent",
+        "com.apple.localauthentication.uiagent",
+        "com.apple.coreservices.uiagent",
+        "com.apple.controlcenter",
+        "com.apple.systemuiserver",
+        "com.apple.dock",
+        "com.apple.windowmanager",
+        "com.apple.siri",
+        "com.apple.siri.launcher",
+        "com.apple.screensaver.engine",
+        "com.apple.airplayuiagent",
+        "com.apple.wifi.wifiagent",
+        "com.apple.textinputmenuagent",
+        "com.apple.textinputswitcher",
+        "com.apple.accessibilityuiserver",
+        "com.apple.wallpaper.agent",
+        "com.apple.corelocationagent",
+        "com.apple.softwareupdatenotificationmanager",
+        "com.apple.keychain-circle-notification",
+        "com.apple.storeuid",
+        "com.apple.powerchime",
+        "com.apple.apps.launcher",
+        "com.apple.exposelauncher",
+    ];
+    if mac_excluded.contains(&lower.as_str()) {
         return true;
     }
-    let leaf = app_id.rsplit(['/', '\\']).next().unwrap_or(app_id);
-    leaf.eq_ignore_ascii_case("logonui.exe")
+    let normalized_path = lower.replace('/', "\\");
+    if normalized_path.ends_with(".xpc")
+        || normalized_path.ends_with(".appex")
+        || normalized_path.contains("\\contents\\helpers\\")
+        || normalized_path.contains("\\contents\\frameworks\\")
+        || normalized_path.contains("\\contents\\plugins\\")
+        || normalized_path.contains("\\contents\\xpcservices\\")
+        || normalized_path.contains("\\windows\\systemapps\\")
+        || normalized_path.contains("\\windows\\immersivecontrolpanel\\")
+    {
+        return true;
+    }
+    if normalized_path.starts_with("\\system\\library\\")
+        && lower != "com.apple.finder"
+        && !normalized_path.ends_with("\\finder.app")
+    {
+        return true;
+    }
+    if let Some(pfn) = crate::focus::pfn_from_store_id(&lower) {
+        return [
+            "microsoft.windows.shellexperiencehost_",
+            "microsoft.windows.startmenuexperiencehost_",
+            "microsoft.windows.search_",
+            "microsoft.lockapp_",
+            "microsoftwindows.client.",
+            "microsoft.windows.cloudexperiencehost_",
+            "microsoft.windows.contentdeliverymanager_",
+            "microsoft.windows.apprep.chxapp_",
+            "microsoft.windows.assignedaccesslockapp_",
+            "microsoft.windows.capturepicker_",
+            "microsoft.windows.oobenetwork",
+            "microsoft.windows.parentalcontrols_",
+            "microsoft.windows.peopleexperiencehost_",
+            "microsoft.windows.pinningconfirmationdialog_",
+            "microsoft.windows.sechealthui_",
+            "microsoft.windows.xgpuejectdialog_",
+            "microsoft.windows.callingshellapp_",
+            "microsoft.bioenrollment_",
+            "microsoft.creddialoghost_",
+            "microsoft.aad.brokerplugin_",
+            "microsoft.accountscontrol_",
+            "microsoft.asynctextservice_",
+            "microsoft.ecapp_",
+            "microsoft.win32webviewhost_",
+            "microsoft.xboxgamecallableui_",
+            "windows.immersivecontrolpanel_",
+            "windows.cbspreview_",
+            "ncsiuwpapp_",
+        ]
+        .iter()
+        .any(|prefix| pfn.starts_with(prefix));
+    }
+    let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    if leaf.ends_with(".scr") {
+        return true;
+    }
+    [
+        "logonui.exe",
+        "lockapp.exe",
+        "winlogon.exe",
+        "consent.exe",
+        "credentialuibroker.exe",
+        "useroobebroker.exe",
+        "applicationframehost.exe",
+        "textinputhost.exe",
+        "windowsinternal.composableshell.experiences.textinput.inputapp.exe",
+        "shellexperiencehost.exe",
+        "shellhost.exe",
+        "startmenuexperiencehost.exe",
+        "searchhost.exe",
+        "searchapp.exe",
+        "searchui.exe",
+        "searchindexer.exe",
+        "minisearchhost.exe",
+        "runtimebroker.exe",
+        "sihost.exe",
+        "ctfmon.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "conhost.exe",
+        "dllhost.exe",
+        "backgroundtaskhost.exe",
+        "pickerhost.exe",
+        "peopleexperiencehost.exe",
+        "screenclippinghost.exe",
+        "smartscreen.exe",
+        "wwahost.exe",
+        "widgets.exe",
+        "widgetservice.exe",
+        "webexperiencehost.exe",
+        "securityhealthsystray.exe",
+        "msedgewebview2.exe",
+    ]
+    .contains(&leaf)
 }
 
 pub fn attribute_interval(input: &Attribution<'_>) -> Option<ScreenTimeBucket> {
@@ -108,7 +242,8 @@ pub fn attribute_interval(input: &Attribution<'_>) -> Option<ScreenTimeBucket> {
         || input.app_id.is_empty()
         || input.display_asleep
         || input.screen_locked
-        || is_lock_screen_app(input.app_id)
+        || input.system_ui
+        || is_non_app_system_id(input.app_id)
     {
         return None;
     }
@@ -213,6 +348,7 @@ pub fn sample_buckets_with_native(
         delta,
         display_asleep: sample.display_asleep,
         screen_locked: sample.screen_locked,
+        system_ui: sample.system_ui,
     }) {
         buckets.push(bucket);
     }
@@ -285,6 +421,7 @@ mod tests {
             title: String::new(),
             display_asleep: false,
             screen_locked: false,
+            system_ui: false,
         }
     }
 
@@ -1154,6 +1291,81 @@ mod tests {
                 .map(|b| b.ms)
                 .sum();
             assert_eq!(app_ms, 0);
+        }
+    }
+
+    #[test]
+    fn non_app_system_overlays_are_excluded_on_macos_and_windows() {
+        let no_browser = status("", "", false, false);
+        let day = local_day_start_ms(1_800_000_000_000);
+        for (id, name) in [
+            ("com.apple.Spotlight", "Spotlight"),
+            ("com.apple.notificationcenterui", "Notification Centre"),
+            ("com.apple.UserNotificationCenter", "UserNotificationCenter"),
+            ("com.apple.UnmountAssistantAgent", "UnmountAssistantAgent"),
+            ("com.apple.loginwindow", "loginwindow"),
+            ("com.apple.controlcenter", "Control Centre"),
+            ("com.apple.SystemUIServer", "SystemUIServer"),
+            ("com.apple.dock", "Dock"),
+            (
+                r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe",
+                "SearchHost",
+            ),
+            (
+                r"C:\Windows\SystemApps\Microsoft.Windows.Search_cw5n1h2txyewy\SearchApp.exe",
+                "Search",
+            ),
+            (
+                r"C:\Windows\SystemApps\ShellExperienceHost_cw5n1h2txyewy\ShellExperienceHost.exe",
+                "Windows Shell Experience Host",
+            ),
+            (
+                r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe",
+                "Start",
+            ),
+            (
+                r"C:\Windows\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe",
+                "Windows Default Lock Screen",
+            ),
+            (r"C:\Windows\System32\LogonUI.exe", "Windows Logon UI"),
+            (
+                r"C:\Windows\System32\ApplicationFrameHost.exe",
+                "Application Frame Host",
+            ),
+            (
+                r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\TextInputHost.exe",
+                "Microsoft Text Input Application",
+            ),
+            (
+                "store:MicrosoftWindows.Client.WebExperience_cw5n1h2txyewy",
+                "Windows Web Experience Pack",
+            ),
+        ] {
+            let s = sample(id, name, 0);
+            assert!(
+                sample_buckets(day, 1000, &s, &no_browser).is_empty(),
+                "expected {id} ({name}) to be excluded from Screen Time"
+            );
+        }
+
+        // Native system_ui flag also suppresses recording even for an unknown overlay id.
+        let mut custom_overlay = sample("com.example.Overlay", "Overlay", 0);
+        custom_overlay.system_ui = true;
+        assert!(sample_buckets(day, 1000, &custom_overlay, &no_browser).is_empty());
+
+        // Real user apps — including Windows Store apps and macOS Finder — stay tracked.
+        for (id, name) in [
+            ("com.apple.finder", "Finder"),
+            ("com.apple.Safari", "Safari"),
+            ("com.microsoft.VSCode", "Visual Studio Code"),
+            (r"C:\Program Files\Spotify\Spotify.exe", "Spotify"),
+            (
+                "store:Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+                "Calculator",
+            ),
+        ] {
+            let s = sample(id, name, 0);
+            assert_one(&sample_buckets(day, 1000, &s, &no_browser), "app", id, 1000);
         }
     }
 }

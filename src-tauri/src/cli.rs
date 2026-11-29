@@ -557,7 +557,13 @@ fn load_from_connection(conn: &rusqlite::Connection) -> Result<crate::models::Sn
                     })
                 })
                 .map_err(|e| e.to_string())?;
-            rows.map(|row| row.map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?
+            let all: Vec<crate::models::ScreenTimeBucket> =
+                rows.map(|row| row.map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
+            all.into_iter()
+                .filter(|b| {
+                    !(b.kind == "app" && crate::screen_time::is_non_app_system_id(&b.target))
+                })
+                .collect()
         },
         preferences: read_snapshot_rows(conn, "SELECT payload FROM preferences WHERE id=1")?
             .pop()
@@ -620,9 +626,19 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         Command::TestNotify(title, body) => {
-            crate::desktop_settings::notify(&title, &body);
-            println!("Test notification dispatched: {title} - {body}");
-            0
+            // Report what the notification centre actually did. `notify` returns
+            // before delivery is decided, so the old unconditional "dispatched"
+            // line claimed success for a notification that was dropped.
+            match crate::desktop_settings::notify_checked("general", &title, &body) {
+                Ok(()) => {
+                    println!("Test notification delivered: {title} - {body}");
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Test notification failed: {error}");
+                    1
+                }
+            }
         }
         Command::OpenGui => {
             let correlation = crate::lifecycle_log::new_correlation("cli");

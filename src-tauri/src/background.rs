@@ -1320,32 +1320,66 @@ fn spawn_gui_in_user_session(spawned: &mut Option<Child>) -> bool {
                 }
             }
         }
-        // A Force Quit / `kill -9` leaves LaunchServices holding a record
-        // for the dead instance, so the coalescing `open -a` above fails
-        // with -600 (procNotFound) instead of starting a new GUI — the
-        // supervisor then burned its whole circuit-breaker budget on
-        // launches that could never happen. Force a new instance instead.
-        // `GuiLock` still admits exactly one GUI: if a real launch is
-        // already in flight it wins the lock and this instance exits.
+        // LaunchServices refused the coalesced request. The usual reason is
+        // that it still holds a record for the GUI instance that was just
+        // Force Quit, and needs a moment to reap it — so retry the *same*
+        // coalesced request before doing anything more direct. Retrying is
+        // safe: `open -a` never creates a second instance.
+        for attempt in 1..=3 {
+            std::thread::sleep(Duration::from_millis(150));
+            let retry = crate::platform::request_gui_activation("supervisor", &correlation);
+            log::info!(
+                "lifecycle event=gui_request_retry attempt={attempt} result={} source=supervisor correlation={correlation}",
+                retry.as_str()
+            );
+            if retry != crate::platform::GuiActivation::Failed {
+                return true;
+            }
+        }
+        // Last resort: start the GUI directly. This is deliberately NOT
+        // `open -n`. `open -n` asks LaunchServices for a *new instance*, and
+        // an instance LaunchServices creates for a bundle it still believes
+        // is running is exactly how the second and third Dock tiles appeared
+        // — one of them a launching record that never completed, which the
+        // user could only remove with Force Quit. Launching the bundle's own
+        // executable registers the one ordinary application identity, and
+        // `GuiLock` (taken before AppKit initialises) still admits exactly one
+        // GUI: if a real launch is already in flight, this instance exits
+        // without touching AppKit.
+        //
+        // The child is detached with `setsid` so it neither inherits this
+        // process's stdio nor dies with it: launchd kills a job's whole
+        // process group when the job exits, and a GUI spawned into this
+        // group would be taken down with the engine it was meant to survive.
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(bundle) = app_bundle_root(&exe) {
-                let launched = Command::new("/usr/bin/open")
-                    .arg("-n")
-                    .arg("-a")
-                    .arg(&bundle)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .map(|status| status.success())
-                    .unwrap_or(false);
-                if launched {
+            let gui = crate::launch::gui_executable(&exe);
+            let mut command = Command::new(&gui);
+            command
+                .env(crate::lifecycle_log::LAUNCH_SOURCE_ENV, "supervisor")
+                .env(crate::lifecycle_log::CORRELATION_ENV, &correlation)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                command.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            match command.spawn() {
+                Ok(child) => {
                     log::warn!(
-                        "lifecycle event=gui_request result=forced_new_instance source=supervisor correlation={correlation}"
+                        "lifecycle event=gui_request result=direct_spawn source=supervisor correlation={correlation} pid={}",
+                        child.id()
                     );
+                    *spawned = Some(child);
                     return true;
                 }
-                log::error!("Forced GUI relaunch failed for bundle {}", bundle.display());
+                Err(error) => {
+                    log::error!("Direct GUI relaunch failed for {}: {error}", gui.display());
+                }
             }
         }
         log::error!("Could not request a Preelock GUI launch through LaunchServices.");
@@ -1551,6 +1585,18 @@ pub fn run() -> i32 {
     crate::platform::init_background_daemon();
     crate::lifecycle_log::init();
     let correlation = crate::lifecycle_log::log_process_start("background");
+    // Single-application-identity guard. `init_background_daemon` must stay
+    // free of AppKit: if anything ever makes this process an application
+    // again, LaunchServices gains a second com.preelock.desktop instance,
+    // which poisons `open -a` after a Force Quit and adds a Dock icon that
+    // cannot be quit. Loud, but never fatal: enforcement matters more than
+    // the cosmetic defect the guard exists to catch.
+    if crate::platform::headless_identity_violation() == Some(true) {
+        log::error!(
+            "lifecycle event=identity_violation mode=background — this process registered a \
+             LaunchServices application identity; expect duplicate Dock icons and failed relaunches"
+        );
+    }
     install_shutdown_handler();
     #[cfg(target_os = "macos")]
     crate::dns_proxy::cleanup_stale_redirect();
@@ -1642,6 +1688,9 @@ pub fn run() -> i32 {
     let mut spawned_gui: Option<Child> = None;
     let mut next_tick = std::time::Instant::now();
     let mut next_supervisor_check = std::time::Instant::now();
+    // One notice per GUI-relaunch outage, so a circuit-broken relaunch
+    // cannot spam the notification centre every 200 ms.
+    let mut gui_relaunch_warned = false;
 
     let flush_shutdown = |engine: &mut Engine| {
         crate::lifecycle::system_shutdown();
@@ -1705,9 +1754,28 @@ pub fn run() -> i32 {
             ) && !spawn_gui_in_user_session(&mut spawned_gui)
                 && should_supervise
             {
-                if let Err(error) = crate::tray::ensure_running(&dir) {
-                    log::warn!("Could not start tray after GUI launch failure: {error}");
+                // The GUI could not be reopened. There is deliberately no
+                // second tray process to fall back to: a tray needs an
+                // NSApplication, and an NSApplication here would be a second
+                // `com.preelock.desktop` LaunchServices identity — the exact
+                // thing that used to leave duplicate, unquittable Dock icons
+                // and make every later `open -a` fail with -600. Enforcement
+                // is unaffected (this process owns it); only the window is
+                // missing, so say so once per outage instead of silently.
+                if !gui_relaunch_warned {
+                    gui_relaunch_warned = true;
+                    log::error!(
+                        "lifecycle event=gui_relaunch_failed active_session=true — enforcement continues without a window"
+                    );
+                    crate::desktop_settings::notify(
+                        "Preelock is still blocking",
+                        "Your session is active and its restrictions are still enforced, but the \
+                         Preelock window could not be reopened. Open Preelock from Applications to \
+                         see it.",
+                    );
                 }
+            } else if ui_alive || !should_supervise {
+                gui_relaunch_warned = false;
             }
         }
 
@@ -1766,6 +1834,64 @@ mod tests {
         writeln!(file, "{pid}").unwrap();
         file.try_lock_exclusive().unwrap();
         file
+    }
+
+    /// The single-application-identity invariant, checked against the real
+    /// native library. A headless mode that creates an `NSApplication`
+    /// registers a second `com.preelock.desktop` LaunchServices identity, and
+    /// that second identity is what left duplicate, unquittable Dock icons and
+    /// made every `open -a` fail with `-600 procNotFound` after a Force Quit.
+    /// If `preelock_init_background_daemon` ever goes back to calling
+    /// `TransformProcessType` or `[NSApplication sharedApplication]`, this
+    /// fails instead of shipping.
+    #[test]
+    fn a_headless_mode_never_creates_an_application_identity() {
+        crate::platform::init_background_daemon();
+        assert_eq!(
+            crate::platform::headless_identity_violation(),
+            Some(false),
+            "a headless mode registered an application identity"
+        );
+    }
+
+    /// The supervisor must never ask LaunchServices for a *new instance*.
+    /// `open -n` bypasses the coalescing that keeps one app per bundle id, so
+    /// every supervisor pass added another Dock tile — and a tile for an
+    /// instance LaunchServices still thought was starting is the frozen icon
+    /// that answers neither a click nor Quit. The last-resort path spawns the
+    /// bundle executable directly instead, which `GuiLock` still keeps single.
+    #[test]
+    fn the_supervisor_never_forces_a_new_launchservices_instance() {
+        let all = include_str!("../src/background.rs");
+        // Scan only the production code: the test module below mentions the
+        // forbidden strings on purpose.
+        let source = all
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("-- no production section found");
+        let without_comments: String = {
+            let mut out = String::with_capacity(source.len());
+            for line in source.lines() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                out.push_str(trimmed);
+                out.push('\n');
+            }
+            out
+        };
+        assert!(
+            !without_comments.contains("\"-n\""),
+            "background.rs must not pass `-n` to /usr/bin/open: it forces a second \
+             LaunchServices instance and a second Dock icon"
+        );
+        assert!(
+            !without_comments.contains("forced_new_instance"),
+            "the forced-new-instance relaunch was removed on purpose"
+        );
+        // And the GUI relaunch still goes through the coalesced path first.
+        assert!(without_comments.contains("request_gui_activation(\"supervisor\""));
     }
 
     #[test]

@@ -55,6 +55,9 @@ export interface SessionReviewProps {
   safariWarning?: boolean;
   /** Lock summary text (schedule dialog), null when no lock. */
   lockText?: string | null;
+  /** Optional handler to open the browser-extension connect modal from
+   *  the confirmation review popup when the browser is not connected. */
+  onConnectBrowser?: () => void;
   /** Clock for the expected end time; defaults to now. Pinned
    *  in state so re-renders do not shift the displayed time. */
   nowMs?: number;
@@ -129,6 +132,7 @@ export function SessionReview({
   cameraPermission,
   platform,
   lockText,
+  onConnectBrowser,
   nowMs,
 }: SessionReviewProps) {
   const [frozenNowMs] = useState(() => nowMs ?? Date.now());
@@ -509,6 +513,21 @@ export function SessionReview({
             </p>
           )}
         </section>
+      )}
+
+      {onConnectBrowser && !isSafari && !browserConnected && (
+        <div className="session-connect-callout">
+          <p className="small session-connect-text">
+            Connect browser with extension for a better experience.
+          </p>
+          <button
+            type="button"
+            className="session-connect-button"
+            onClick={onConnectBrowser}
+          >
+            Connect
+          </button>
+        </div>
       )}
     </>
   );

@@ -34,6 +34,7 @@ vi.mock('../services/api', () => ({
     snapshot: vi.fn(),
     execute: vi.fn(),
     focusSetup: vi.fn(),
+    installedApplications: vi.fn().mockResolvedValue([]),
     capabilities: vi.fn(),
     blockAttempts: vi.fn().mockResolvedValue([]),
     appIcon: vi.fn().mockResolvedValue(null),
@@ -148,6 +149,7 @@ beforeEach(() => {
     structuredClone(useAppStore.getState().data),
   );
   vi.mocked(api.capabilities).mockResolvedValue([]);
+  vi.mocked(api.installedApplications).mockResolvedValue([]);
   vi.mocked(api.focusSetup).mockResolvedValue({
     platform: 'macos',
     native_available: true,
@@ -210,8 +212,16 @@ it('opening one panel closes the other', async () => {
   ).toBeInTheDocument();
 });
 
-it('the app picker lists recently used apps, most used first', async () => {
+it('the app picker lists installed and used apps alphabetically, filters system overlays, and supports search', async () => {
+  vi.mocked(api.installedApplications).mockResolvedValue([
+    { id: 'com.spotify.client', name: 'Spotify' },
+    { id: 'com.figma.Desktop', name: 'Figma' },
+    { id: 'com.apple.finder', name: 'Finder' },
+  ]);
   seed([
+    bucket('Zoom', 'us.zoom.xos', 90),
+    bucket('UserNotificationCenter', 'com.apple.UserNotificationCenter', 15),
+    bucket('UnmountAssistantAgent', 'com.apple.UnmountAssistantAgent', 10),
     bucket('Beta App', 'com.example.beta', 30),
     bucket('Alpha App', 'com.example.alpha', 60),
   ]);
@@ -221,14 +231,49 @@ it('the app picker lists recently used apps, most used first', async () => {
   await user.click(
     screen.getByRole('button', { name: 'Block for a set time' }),
   );
-  // The trigger defaults to the most-used app.
+  // The trigger defaults to the first app alphabetically (Alpha App).
   const trigger = screen.getByRole('button', { name: 'Alpha App' });
   await user.click(trigger);
   expect(
     screen.getAllByRole('option').map((option) => option.textContent),
-  ).toEqual(['Alpha App', 'Beta App']);
-  await user.click(screen.getByRole('option', { name: 'Beta App' }));
-  expect(screen.getByRole('button', { name: 'Beta App' })).toBeInTheDocument();
+  ).toEqual(['Alpha App', 'Beta App', 'Figma', 'Spotify', 'Zoom']);
+  // Search filters the dropdown options.
+  const search = screen.getByPlaceholderText('Search apps...');
+  await user.type(search, 'spot');
+  expect(
+    screen.getAllByRole('option').map((option) => option.textContent),
+  ).toEqual(['Spotify']);
+  await user.click(screen.getByRole('option', { name: 'Spotify' }));
+  expect(screen.getByRole('button', { name: 'Spotify' })).toBeInTheDocument();
+});
+
+it('shows installed apps even when there is no recent Screen Time usage yet', async () => {
+  vi.mocked(api.installedApplications).mockResolvedValue([
+    { id: 'com.spotify.client', name: 'Spotify' },
+    { id: 'com.discord.Discord', name: 'Discord' },
+  ]);
+  mockCreateAppLock();
+  seed([]);
+  const user = userEvent.setup();
+  await screen.findByText('App lock');
+  await user.click(screen.getByRole('button', { name: 'Block apps' }));
+  await user.click(
+    screen.getByRole('button', { name: 'Block for a set time' }),
+  );
+  const trigger = await screen.findByRole('button', { name: 'Discord' });
+  await user.click(trigger);
+  expect(
+    screen.getAllByRole('option').map((option) => option.textContent),
+  ).toEqual(['Discord', 'Spotify']);
+  await user.click(screen.getByRole('option', { name: 'Spotify' }));
+  await user.click(screen.getByRole('button', { name: 'Start block' }));
+  expect(api.execute).toHaveBeenCalledWith({
+    type: 'create_app_lock',
+    title: 'Spotify',
+    kind: 'app',
+    target: 'com.spotify.client',
+    rule: { kind: 'timed', minutes: 60 },
+  });
 });
 
 it('creates a timed app block with a preset duration', async () => {

@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   appLockStatus,
   appLockTodayUsageMs,
+  blockableApps,
   formatAppLockMinutes,
+  isBlockableAppExcluded,
+  isNoiseScreenTimeApp,
   normalizeAppLockDomain,
   recentApps,
   validateAppLockForm,
@@ -203,5 +206,67 @@ describe('appLockStatus', () => {
       enforced: true,
       text: 'Limit reached — blocking until midnight',
     });
+  });
+});
+
+describe('noise filtering and blockableApps', () => {
+  it('identifies OS overlay / search / login / notification targets', () => {
+    for (const target of [
+      'com.apple.Spotlight',
+      'com.apple.notificationcenterui',
+      'com.apple.UserNotificationCenter',
+      'com.apple.UnmountAssistantAgent',
+      'com.apple.loginwindow',
+      'C:\\Windows\\SystemApps\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\\SearchHost.exe',
+      'C:\\Windows\\SystemApps\\ShellExperienceHost_cw5n1h2txyewy\\ShellExperienceHost.exe',
+      'C:\\Windows\\SystemApps\\Microsoft.LockApp_cw5n1h2txyewy\\LockApp.exe',
+      'C:\\Windows\\System32\\LogonUI.exe',
+      'store:MicrosoftWindows.Client.WebExperience_cw5n1h2txyewy',
+    ]) {
+      expect(isNoiseScreenTimeApp(target)).toBe(true);
+      expect(isBlockableAppExcluded(target)).toBe(true);
+    }
+    // Finder is kept in Screen Time, but excluded from App Lock.
+    expect(isNoiseScreenTimeApp('com.apple.finder')).toBe(false);
+    expect(isBlockableAppExcluded('com.apple.finder')).toBe(true);
+    // Real user apps are allowed in both.
+    expect(isNoiseScreenTimeApp('com.spotify.client')).toBe(false);
+    expect(isBlockableAppExcluded('com.spotify.client')).toBe(false);
+  });
+
+  it('merges installed and recent apps, filters excluded apps, and sorts alphabetically', () => {
+    const apps = blockableApps(
+      [
+        { id: 'com.spotify.client', name: 'Spotify' },
+        { id: 'com.apple.finder', name: 'Finder' },
+        { id: 'com.preelock.desktop', name: 'Preelock' },
+        { id: 'com.figma.Desktop', name: 'Figma' },
+      ],
+      [
+        bucket('app', 'com.spotify.client', 10 * 60_000),
+        bucket('app', 'com.apple.UserNotificationCenter', 5 * 60_000),
+        bucket('app', 'com.apple.UnmountAssistantAgent', 5 * 60_000),
+        {
+          day_ms: DAY,
+          kind: 'app',
+          target: 'com.example.zoom',
+          name: 'Zoom',
+          ms: 90 * 60_000,
+        },
+        {
+          day_ms: DAY,
+          kind: 'app',
+          target: 'com.example.discord',
+          name: 'Discord',
+          ms: 5 * 60_000,
+        },
+      ],
+    );
+    expect(apps.map((a) => a.name)).toEqual([
+      'Discord',
+      'Figma',
+      'Spotify',
+      'Zoom',
+    ]);
   });
 });

@@ -74,6 +74,10 @@ export const api = {
   ) => invoke<void>('open_setup', { target, browserId }),
   focusSetup: (browserId?: string) =>
     invoke<FocusSetup>('focus_setup', { browserId: browserId ?? null }),
+  installedApplications: () =>
+    desktop
+      ? invoke<{ id: string; name: string }[]>('installed_applications')
+      : Promise.resolve([]),
   requestCamera: () => invoke<void>('request_camera'),
   resetPairing: () => invoke<void>('reset_browser_pairing'),
   reconnectBrowser: () =>

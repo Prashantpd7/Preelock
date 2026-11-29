@@ -206,6 +206,12 @@ fn capabilities() -> Vec<capabilities::Capability> {
     capabilities::list()
 }
 #[tauri::command]
+async fn installed_applications() -> Result<Vec<platform::Application>, String> {
+    tauri::async_runtime::spawn_blocking(platform::installed_applications)
+        .await
+        .map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn focus_setup(
     app: tauri::AppHandle,
     browser_id: Option<String>,
@@ -387,7 +393,7 @@ fn build_menu_for_state(
 fn notify_with_app_prefs(app: &tauri::AppHandle, title: &str, body: &str) {
     let (enabled, sound, volume) = app
         .try_state::<IpcClient>()
-        .and_then(|c| c.ping().ok().map(|p| p.notification_prefs))
+        .and_then(|c| c.ping_for_quit().ok().map(|p| p.notification_prefs))
         .unwrap_or((true, true, 50));
     if enabled {
         desktop_settings::notify(title, body);
@@ -396,13 +402,45 @@ fn notify_with_app_prefs(app: &tauri::AppHandle, title: &str, body: &str) {
         }
     }
 }
+/// The Tauri event name the window listens on for messages it must show
+/// itself. Pinned by a test because the other half of the contract is a
+/// string in `src/components/AppNotice.tsx`: if either side is renamed, the
+/// notification silently stops appearing in the window again.
+pub(crate) const NOTICE_EVENT: &str = "preelock-notice";
+
+/// Tell the window to show `title`/`body` itself.
+///
+/// Needed because macOS will not present a banner for the app that is already
+/// frontmost: it asks the delegate, the delegate answers, and nothing appears
+/// (measured directly, `event=notification_present active=1` with no banner,
+/// for both `.banner` and `.alert`). Any message the user can only trigger
+/// from inside the window — a refused close, a refused quit — therefore has
+/// to be shown in the window, or it is heard and never seen.
+///
+/// Best effort: a closed or not-yet-created window simply means the OS
+/// notification carried the message, which is the right outcome when some
+/// other app has focus.
+pub(crate) fn show_in_window(app: &tauri::AppHandle, title: &str, body: &str) {
+    use tauri::Emitter;
+    if let Err(error) = app.emit(
+        NOTICE_EVENT,
+        serde_json::json!({ "title": title, "body": body }),
+    ) {
+        log::debug!("[NOTICE] could not reach the window: {error}");
+    }
+}
 fn blocked_quit(app: &tauri::AppHandle) {
     show_window(app);
-    notify_with_app_prefs(
-        app,
+    let (title, body) = (
         "Session in progress",
         "Finish your focus session before closing Preelock.",
     );
+    // The window is shown by this very action, so Preelock is the active app
+    // and the OS banner will be suppressed. Show it in the window as well;
+    // the notification still goes out for the cases where Preelock is not
+    // frontmost (tray menu, Cmd+Q from another app).
+    show_in_window(app, title, body);
+    notify_with_app_prefs(app, title, body);
 }
 
 /// Marks live sessions completed directly in SQLite (best effort). Used by
@@ -436,11 +474,38 @@ fn mark_sessions_completed(data_dir: &std::path::Path, only: Option<&str>) {
     }
 }
 
-/// Startup safety net: remove blocks that no live session owns.
+fn has_enforced_system_blocks_in_store(data_dir: &std::path::Path) -> bool {
+    let db_path = crate::cli::db_path(data_dir);
+    let Ok(snapshot) = crate::cli::load_snapshot_readonly(&db_path) else {
+        return false;
+    };
+    if snapshot.preferences.paused {
+        return false;
+    }
+    if snapshot.adult_block.enabled {
+        return true;
+    }
+    let now = crate::clock::now();
+    let day_ms = crate::screen_time::local_day_start_ms(now);
+    if snapshot
+        .app_locks
+        .iter()
+        .any(|lock| crate::applocks::is_enforced(lock, &snapshot.screen_time_usage, day_ms, now))
+    {
+        return true;
+    }
+    !crate::allowances::exhausted_site_rules(&snapshot.allowances, now).is_empty()
+}
+
+/// Startup safety net: remove blocks that no live engine or active commitment owns.
 ///
-/// A crash, force-quit, or stuck session must never leave the machine
-/// blocked after a relaunch. Blocks are kept only when a live session is
-/// in the store AND a background engine is actually alive to own it.
+/// A crash or orphaned session must never leave the machine blocked after a
+/// relaunch. Blocks are preserved whenever:
+/// - the `--background` engine is already alive (it owns all active sessions,
+///   app/website locks, allowances, and adult blocking), OR
+/// - a live session has a durable shutdown checkpoint expecting recovery, OR
+/// - active standalone locks / adult blocking exist in the store for the
+///   background engine that is about to start.
 fn startup_safety_net(data_dir: &std::path::Path) {
     let client = IpcClient::new(data_dir);
     let db_path = crate::cli::db_path(data_dir);
@@ -464,19 +529,28 @@ fn startup_safety_net(data_dir: &std::path::Path) {
                 })
         });
 
-    // Give a just-started engine a moment to take its lock before
-    // declaring the stored session orphaned.
-    let mut engine_alive = client.ping().is_ok();
-    for _ in 0..15 {
-        if engine_alive || crate::background::engine_process_alive(data_dir) {
-            break;
+    let mut engine_alive =
+        client.ping().is_ok() || crate::background::engine_process_alive(data_dir);
+    if !engine_alive && live_from_store {
+        // Give a just-started engine a moment to take its lock before
+        // declaring the stored session orphaned.
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if client.ping().is_ok() || crate::background::engine_process_alive(data_dir) {
+                engine_alive = true;
+                break;
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        engine_alive = client.ping().is_ok();
     }
-    let engine_alive = engine_alive || crate::background::engine_process_alive(data_dir);
 
-    if live_from_store && !engine_alive {
+    if engine_alive {
+        log::info!(
+            "[SAFETY_NET] Background engine is live and owns enforcement; leaving blocks in place."
+        );
+        return;
+    }
+
+    if live_from_store {
         // A durable checkpoint that expects a resume is NOT an orphan. After
         // an OS shutdown/restart the engine has not started yet when this
         // runs (the GUI is the one that starts it), so ending "ownerless"
@@ -504,10 +578,14 @@ fn startup_safety_net(data_dir: &std::path::Path) {
         );
         mark_sessions_completed(data_dir, None);
     }
-    if live_from_store && engine_alive {
-        log::info!("[SAFETY_NET] Live session owned by a live engine; leaving blocks in place.");
+
+    if has_enforced_system_blocks_in_store(data_dir) {
+        log::info!(
+            "[SAFETY_NET] Active app/website locks or adult blocking present in store; preserving blocks for background engine startup."
+        );
         return;
     }
+
     match crate::privileged_helper::unblock_everything("startup safety net") {
         Ok(()) => log::info!("[SAFETY_NET] No ownerless blocks remain."),
         Err(error) => log::warn!("[SAFETY_NET] Cleanup incomplete: {error}"),
@@ -544,29 +622,25 @@ fn active_session_for_quit(data_dir: &std::path::Path) -> bool {
 /// the macOS `applicationShouldTerminate:` guard).
 ///
 /// Anti-bypass rule (`crate::quit::quit_action`): quitting the window while
-/// a session is live must NOT end that session. The GUI exits, but the
-/// `--background` engine keeps owning the session, its blocks stay applied,
-/// and `UiRelaunchSupervisor` reopens the window within about a second, so
-/// Cmd+Q / Alt+F4 cannot be used to escape a session.
+/// a session is live refuses the quit and shows the window.
 ///
-/// When there is no live session, quitting must leave the machine
-/// unblocked, even when the background engine is dead or hung — the
-/// 2026-11-24 incident left 1,103 bytes of Preelock blocks in /etc/hosts
-/// after a confirmed quit because cleanup depended on the engine. That
-/// order matters:
-///   1. end live sessions (engine IPC, best effort),
-///   2. stop the engine so it cannot re-apply policy,
-///   3. clear blocks through the helper/hosts directly, and verify,
-///   4. exit the GUI.
+/// When no session is live, quitting exits ONLY the thin GUI process:
+/// `--background` stays running so scheduled sessions, "Start once at"
+/// one-shot timers, Screen Time app/website locks, allowances, adult
+/// website blocking, and notifications continue operating independently of
+/// whether the GUI window is open or closed.
 fn quit(app: &tauri::AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let client = app.state::<IpcClient>().inner().clone();
         let dir = client.data_dir().to_path_buf();
-        // The authoritative live-session check: the engine's ping, and a
-        // read-only store/checkpoint fallback when the engine is gone (a
-        // force-quit background engine must not turn Cmd+Q into a bypass).
-        let has_active = match client.ping() {
+        // The authoritative live-session check, with a strict time budget:
+        // a busy or wedged engine must never be able to hold the quit path
+        // open (that looked identical to "the app won't close", and pushed
+        // users to Force Quit). Falls back to the read-only store/checkpoint
+        // when the engine cannot answer — a force-quit background engine must
+        // not turn Cmd+Q into a bypass.
+        let has_active = match client.ping_for_quit() {
             Ok(info) => info.has_active,
             Err(_) => active_session_for_quit(&dir),
         };
@@ -574,7 +648,7 @@ fn quit(app: &tauri::AppHandle) {
             // Refuse the quit: nothing exits, nothing is released, and the
             // session keeps its remaining time and blocks. If the engine
             // died, bring it back first so enforcement is not lost.
-            if client.ping().is_err() {
+            if client.ping_for_quit().is_err() {
                 if let Err(error) = background::ensure_running(&dir) {
                     log::warn!("[QUIT] Could not restart the background engine: {error}");
                 }
@@ -585,18 +659,27 @@ fn quit(app: &tauri::AppHandle) {
             blocked_quit(&app);
             return;
         }
-        // Stop the engine FIRST so it cannot re-apply its policy, then
-        // mark its sessions completed durably. Neither step is allowed to
-        // depend on an engine IPC answer — that was the bug that left
-        // 1,103 bytes of blocks in /etc/hosts after a confirmed quit.
-        background::stop_background(&dir);
-        mark_sessions_completed(&dir, None);
-        match crate::privileged_helper::unblock_everything("quit") {
-            Ok(()) => log::info!("[QUIT] All Preelock blocks removed before exit."),
-            Err(error) => log::warn!("[QUIT] Block cleanup incomplete: {error}"),
+        // Keep `--background` running across GUI quits so scheduled sessions,
+        // one-shot timers, app/website locks, adult blocking, and Screen Time
+        // remain active until completion.
+        if client.ping_for_quit().is_err() {
+            if let Err(error) = background::ensure_running(&dir) {
+                log::warn!("[QUIT] Could not ensure background engine is running: {error}");
+            }
         }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        crate::dns_proxy::cleanup_at_exit();
+        if client.ping_for_quit().is_ok() {
+            client.ui_exiting_for_quit();
+            background::clear_desktop_heartbeat(&dir);
+        } else if !background::engine_process_alive(&dir)
+            && !has_enforced_system_blocks_in_store(&dir)
+        {
+            match crate::privileged_helper::unblock_everything("quit") {
+                Ok(()) => log::info!("[QUIT] All Preelock blocks removed before exit."),
+                Err(error) => log::warn!("[QUIT] Block cleanup incomplete: {error}"),
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            crate::dns_proxy::cleanup_at_exit();
+        }
         disconnect_ui(&app);
     });
 }
@@ -766,6 +849,16 @@ pub fn run() {
     // The GUI owns the delegate before its run loop starts so a cold-launch
     // notification response is delivered, not dropped.
     platform::install_notification_delegate();
+    // Windows: claim the AppUserModelID before any window exists. Microsoft
+    // requires it during the initial startup routine; without it the taskbar
+    // groups the window under the raw executable and the notification
+    // platform has a registered identity that no running process owns, so a
+    // toast click can look like nothing happened. macOS must NOT do this — the
+    // GUI is the only holder of the bundle identity there (see ARCHITECTURE
+    // 2.1a) and any AppKit call from a headless mode is what created the
+    // duplicate, unquittable Dock icons.
+    #[cfg(target_os = "windows")]
+    crate::platform::settings_windows::advertise_app_user_model_id();
     let setup_dir = dir.clone();
 
     let builder = tauri::Builder::default();
@@ -865,7 +958,10 @@ pub fn run() {
             app.manage(StartHidden::default());
             desktop_settings::install_quit_guard(app.handle()).map_err(std::io::Error::other)?;
             sync_login_for_sessions(app.handle());
-            crate::tray::wait_for_release(&dir, crate::tray::gui_takeover_wait());
+            // The GUI is the one and only process that may own this bundle's
+            // LaunchServices application identity. There is no tray-process
+            // handover to wait for any more (`crate::tray` explains why it was
+            // removed), so the icon is built immediately below.
             let start_hidden = pending_click.is_none()
                 && crate::quit::login_window_action(
                     initial_ping.has_active,
@@ -1059,7 +1155,10 @@ pub fn run() {
                 if lifecycle::ending() {
                     return;
                 }
-                let ping = window.app_handle().state::<IpcClient>().ping();
+                let ping = window
+                    .app_handle()
+                    .state::<IpcClient>()
+                    .ping_for_quit();
                 let (has_active, _has_strict) = match &ping {
                     Ok(info) => (info.has_active, info.has_active_strict),
                     Err(_) => {
@@ -1096,6 +1195,7 @@ pub fn run() {
             get_app_icon,
             capabilities,
             focus_setup,
+            installed_applications,
             request_camera,
             reset_browser_pairing,
             open_setup,
@@ -1119,7 +1219,12 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { .. } if lifecycle::ending() => {
                 desktop_settings::approve_quit();
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
-                dns_proxy::cleanup_at_exit();
+                if app
+                    .try_state::<IpcClient>()
+                    .is_none_or(|c| !background::engine_process_alive(c.data_dir()))
+                {
+                    dns_proxy::cleanup_at_exit();
+                }
                 // Background engine handles OS shutdown checkpointing cleanly.
             }
             tauri::RunEvent::ExitRequested { api, .. }
@@ -1131,7 +1236,7 @@ pub fn run() {
                 {
                     let has_strict = app
                         .try_state::<IpcClient>()
-                        .and_then(|c| c.ping().ok().map(|p| p.has_active_strict))
+                        .and_then(|c| c.ping_for_quit().ok().map(|p| p.has_active_strict))
                         .unwrap_or_else(|| {
                             active_session_for_quit(
                                 &app.try_state::<IpcClient>()
@@ -1148,8 +1253,8 @@ pub fn run() {
             }
             tauri::RunEvent::ExitRequested { .. } => {
                 desktop_settings::approve_quit();
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                dns_proxy::cleanup_at_exit();
+                // Never run dns_proxy::cleanup_at_exit() on normal GUI exit:
+                // `--background` stays running and owns active blocks.
             }
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Reopen { .. } => {
@@ -1262,6 +1367,47 @@ mod tests {
         );
     }
 
+    /// The window-side half of this contract is the literal
+    /// `'preelock-notice'` in `src/components/AppNotice.tsx`. Renaming either
+    /// side alone would make the close-refused message invisible again — the
+    /// exact bug this exists to fix — so both halves are asserted here.
+    #[test]
+    fn notice_event_name_matches_the_window_listener() {
+        assert_eq!(NOTICE_EVENT, "preelock-notice");
+        let component = include_str!("../../src/components/AppNotice.tsx");
+        assert!(
+            component.contains("'preelock-notice'") || component.contains("\"preelock-notice\""),
+            "AppNotice.tsx no longer listens on the event Rust emits"
+        );
+    }
+
+    /// A refused close must reach the window *and* the notification centre.
+    /// macOS will not banner a notification to the app that is already
+    /// frontmost (measured: `event=notification_present active=1`, no banner,
+    /// for `.banner` and `.alert`), and refusing a close only happens while
+    /// the user is in the window — so dropping either half loses the message.
+    #[test]
+    fn a_refused_close_notifies_the_window_and_the_notification_centre() {
+        let source = include_str!("lib.rs");
+        let start = source
+            .find("fn blocked_quit(")
+            .expect("blocked_quit disappeared");
+        let end = (start + 900).min(source.len());
+        let body = &source[start..end];
+        assert!(
+            body.contains("show_in_window(app, title, body)"),
+            "blocked_quit must show the message in the window"
+        );
+        assert!(
+            body.contains("notify_with_app_prefs(app, title, body)"),
+            "blocked_quit must still send the OS notification"
+        );
+        assert!(
+            body.contains("show_window(app)"),
+            "blocked_quit must bring the window forward"
+        );
+    }
+
     #[test]
     fn gui_lock_different_directories_are_independent() {
         let dir1 = tempfile::tempdir().unwrap();
@@ -1290,5 +1436,46 @@ mod tests {
         drop(lock);
         assert!(!lock_path.exists(), "gui.lock must be removed on drop");
         assert!(!pid_path.exists(), "gui.pid must be removed on drop");
+    }
+
+    #[test]
+    fn enforced_system_blocks_detected_for_app_locks_and_adult_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+        assert!(!has_enforced_system_blocks_in_store(dir.path()));
+
+        // Active timed website lock keeps system blocks enforced even with no active session.
+        let snap = engine
+            .execute(Action::CreateAppLock {
+                title: "Block YouTube".into(),
+                kind: crate::allowances::TargetKind::Site,
+                target: "youtube.com".into(),
+                rule: crate::applocks::AppLockRuleInput::Timed { minutes: 30 },
+            })
+            .unwrap();
+        assert!(has_enforced_system_blocks_in_store(dir.path()));
+
+        // Global pause suspends enforcement.
+        engine.execute(Action::SetPower { enabled: false }).unwrap();
+        assert!(!has_enforced_system_blocks_in_store(dir.path()));
+        engine.execute(Action::SetPower { enabled: true }).unwrap();
+        assert!(has_enforced_system_blocks_in_store(dir.path()));
+
+        // Removing the lock and enabling adult block still counts as enforced.
+        let lock_id = snap.app_locks[0].id.clone();
+        engine
+            .execute(Action::DeleteAppLock { id: lock_id })
+            .unwrap();
+        assert!(!has_enforced_system_blocks_in_store(dir.path()));
+
+        engine
+            .execute(Action::SetAdultBlock {
+                enabled: true,
+                strict: false,
+                minutes: None,
+            })
+            .unwrap();
+        assert!(has_enforced_system_blocks_in_store(dir.path()));
     }
 }

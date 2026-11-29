@@ -28,6 +28,7 @@ export function SessionConfirmDialog({
   cameraPermission,
   platform,
   safariWarning,
+  onConnectBrowser,
   onStart,
   onCancel,
 }: {
@@ -42,6 +43,7 @@ export function SessionConfirmDialog({
   cameraPermission?: string;
   platform?: string;
   safariWarning?: boolean;
+  onConnectBrowser?: () => void;
   onStart: () => void;
   onCancel: () => void;
 }) {
@@ -59,6 +61,7 @@ export function SessionConfirmDialog({
             cameraPermission={cameraPermission}
             platform={platform}
             safariWarning={safariWarning}
+            onConnectBrowser={onConnectBrowser}
           />
         ) : (
           <div>

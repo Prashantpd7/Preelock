@@ -5,6 +5,12 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <mach/mach_time.h>
 #import <objc/runtime.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #import <Carbon/Carbon.h>
 
 int preelock_accessibility_status(void);
@@ -21,13 +27,47 @@ static void onMain(dispatch_block_t work) {
 
 // MARK: - Application lifecycle identity
 //
-// One bundle, several process modes (GUI, --background, --tray,
-// --attention). LaunchServices identifies an application by bundle id. Only
-// the GUI may own the notification delegate or use AppKit for application
-// identity/activation; doing so in a headless mode can register a second
-// com.preelock.desktop identity with no window to activate. The background
-// engine still uses native foreground sampling and enforcement APIs.
+// One bundle, several process modes (GUI, --background, --attention).
+// LaunchServices identifies an application by bundle id, so exactly ONE
+// process — the GUI — may ever own the com.preelock.desktop application
+// identity. The background engine still uses native foreground sampling and
+// enforcement APIs, none of which need an application identity.
 // Headless launch/recovery paths use LaunchServices through /usr/bin/open.
+//
+// WHY THIS IS A HARD RULE (measured on macOS with `lsappinfo list`):
+//   * A bundled process that uses only NSWorkspace, UNUserNotificationCenter,
+//     AVFoundation, Vision, Accessibility and Apple Events gets NO
+//     LaunchServices identity at all.
+//   * Adding a single [NSApplication sharedApplication] (or the deprecated
+//     TransformProcessType, which is itself a LaunchServices call) instantly
+//     registers `bundleID="com.preelock.desktop" fileType="APPL"` — a second
+//     "Preelock" application beside the GUI.
+//   * That second identity is the whole duplicate-icon / stuck-app defect:
+//     after a Force Quit of the GUI, LaunchServices keeps the *engine's*
+//     record as the bundle's running instance and marks it "(in front)", so
+//     every `open -a` / `open -b` / Dock click / notification activation of
+//     com.preelock.desktop fails with -600 (procNotFound) permanently. The
+//     supervisor then needs `open -n`, which adds yet another identity, and
+//     the surviving one has no window and no quit handler: an icon that
+//     cannot be clicked and cannot be quit.
+//
+// `vyHeadlessMode` is set by the headless entry point so the identity guard
+// below can report a violation instead of letting it silently reappear.
+static volatile BOOL vyHeadlessMode = NO;
+/// 1 when this headless process has created an application identity (an
+/// NSApplication), which must never happen. 0 when clean, and -1 when this is
+/// not a headless process at all (the GUI legitimately owns the identity).
+int preelock_headless_identity_violation(void) {
+    if (!vyHeadlessMode) return -1;
+    return NSApp != nil ? 1 : 0;
+}
+/// The number of LaunchServices-visible application identities this process
+/// contributes: 1 if an NSApplication exists, 0 if it does not. Used by the
+/// native probe to assert the headless modes stay invisible to
+/// LaunchServices while still using every native API they need.
+int preelock_application_identity_count(void) {
+    return NSApp != nil ? 1 : 0;
+}
 static NSString *vyBundleIdentifier(void) {
     return NSBundle.mainBundle.bundleIdentifier ?: @"";
 }
@@ -50,29 +90,196 @@ static NSString *vyDataDirectory(void) {
 // (~/Library/Logs/com.preelock.background.stderr.log) and which the Rust
 // logger also mirrors into ~/Library/Logs/Preelock/lifecycle.log. Never log
 // notification titles/bodies or other user content here.
+//
+// The file mirror exists because a GUI started by LaunchServices has no
+// stderr at all: every native lifecycle line — delegate installed, identity
+// guard, notification presentation — used to vanish with it, which made "the
+// notification never popped" impossible to answer (2026-11-29). Written
+// append-only and best-effort; a failure here must never affect the caller.
+static NSString *vyLifecycleLogPath(void) {
+    NSString *override = NSProcessInfo.processInfo.environment[@"PREELOCK_LIFECYCLE_LOG"];
+    if (override.length > 0) return override;
+    return [NSString stringWithFormat:@"%@/Library/Logs/Preelock/lifecycle.log", NSHomeDirectory()];
+}
+
 static void vyLifecycleLog(NSString *format, ...) {
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
     NSLog(@"[preelock-lifecycle] %@", message);
+    @autoreleasepool {
+        static NSDateFormatter *stamp;
+        static dispatch_once_t stampOnce;
+        dispatch_once(&stampOnce, ^{
+            stamp = [NSDateFormatter new];
+            stamp.formatterBehavior = NSDateFormatterBehavior10_4;
+            stamp.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss'Z'";
+            stamp.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        });
+        const char *path = vyLifecycleLogPath().UTF8String;
+        if (path == NULL) return;
+        NSString *line = [NSString stringWithFormat:@"[%@] native[%d] %@\n",
+                          [stamp stringFromDate:NSDate.date], getpid(), message];
+        NSData *payload = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (payload.length == 0) return;
+        // O_APPEND makes the offset move and the write atomic against the other
+        // Preelock processes that share this file (GUI, engine, CLI), which a
+        // seek-then-write NSFileHandle does not.
+        char directory[PATH_MAX];
+        snprintf(directory, sizeof(directory), "%s", path);
+        char *slash = strrchr(directory, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+            mkdir(directory, 0755);
+        }
+        int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        (void)write(fd, payload.bytes, payload.length);
+        close(fd);
+    }
+}
+/// Called from the GUI-only AppKit entry points so that a future refactor
+/// which reaches them from a headless mode is reported in the lifecycle log
+/// instead of silently producing a second Dock identity.
+static void vyWarnIfHeadlessIdentityLeaked(const char *where) {
+    if (vyHeadlessMode && NSApp != nil) {
+        vyLifecycleLog(@"event=identity_violation site=%s pid=%d note=\"a headless mode created an "
+                       @"NSApplication; LaunchServices now sees a second "
+                       @"com.preelock.desktop identity\"",
+                       where, getpid());
+    }
 }
 static char *json(id object) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
     return strdup([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String ?: "null");
 }
-static NSString *displayNameForApp(NSRunningApplication *app) {
-    // Prefer CFBundleDisplayName (e.g. "Visual Studio Code") over the raw
-    // bundle/localized name (e.g. "Code").
-    if (app.bundleIdentifier) {
-        NSBundle *bundle = [NSBundle bundleWithIdentifier:app.bundleIdentifier];
-        NSString *display = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
-        if ([display isKindOfClass:[NSString class]] && display.length > 0) return display;
+static NSString *cleanDisplayName(NSString *raw) {
+    if (![raw isKindOfClass:[NSString class]] || raw.length == 0) return @"";
+    // Strip invisible Unicode directional marks (e.g. U+200E in WhatsApp's
+    // CFBundleDisplayName) and surrounding whitespace so alphabetical sorting works.
+    NSCharacterSet *invisible = [NSCharacterSet characterSetWithCharactersInString:@"\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\uFEFF"];
+    NSArray<NSString *> *parts = [raw componentsSeparatedByCharactersInSet:invisible];
+    NSString *cleaned = [[parts componentsJoinedByString:@""] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([cleaned.lowercaseString hasSuffix:@".app"] && cleaned.length > 4) {
+        cleaned = [cleaned substringToIndex:cleaned.length - 4];
     }
-    return app.localizedName ?: app.bundleIdentifier;
+    return cleaned;
+}
+static NSString *displayNameForBundlePath(NSString *bundlePath, NSBundle *bundle) {
+    if (bundlePath.length > 0) {
+        NSString *finderName = cleanDisplayName([NSFileManager.defaultManager displayNameAtPath:bundlePath]);
+        if (finderName.length > 0) return finderName;
+    }
+    if (bundle) {
+        NSArray<id> *candidates = @[
+            bundle.localizedInfoDictionary[@"CFBundleDisplayName"] ?: @"",
+            bundle.infoDictionary[@"CFBundleDisplayName"] ?: @"",
+            bundle.localizedInfoDictionary[@"CFBundleName"] ?: @"",
+            bundle.infoDictionary[@"CFBundleName"] ?: @"",
+        ];
+        for (id item in candidates) {
+            if ([item isKindOfClass:[NSString class]]) {
+                NSString *cleaned = cleanDisplayName((NSString *)item);
+                if (cleaned.length > 0) return cleaned;
+            }
+        }
+    }
+    if (bundlePath.length > 0) {
+        return cleanDisplayName(bundlePath.lastPathComponent);
+    }
+    return @"";
+}
+static NSString *displayNameForApp(NSRunningApplication *app) {
+    if (app.bundleURL.path.length > 0) {
+        NSBundle *bundle = [NSBundle bundleWithURL:app.bundleURL];
+        NSString *name = displayNameForBundlePath(app.bundleURL.path, bundle);
+        if (name.length > 0) return name;
+    }
+    NSString *localized = cleanDisplayName(app.localizedName);
+    if (localized.length > 0) return localized;
+    return app.bundleIdentifier ?: @"";
 }
 static NSString *executablePathForApp(NSRunningApplication *app) {
     return app.executableURL.path ?: @"";
+}
+static BOOL isNonAppBundleOrPath(NSString *bundleId, NSString *path) {
+    NSString *lowerId = (bundleId ?: @"").lowercaseString;
+    NSString *lowerPath = (path ?: @"").lowercaseString;
+    static NSSet<NSString *> *excludedIds;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        excludedIds = [NSSet setWithArray:@[
+            @"com.apple.loginwindow",
+            @"com.apple.spotlight",
+            @"com.apple.notificationcenterui",
+            @"com.apple.usernotificationcenter",
+            @"com.apple.unmountassistantagent",
+            @"com.apple.securityagent",
+            @"com.apple.localauthentication.uiagent",
+            @"com.apple.coreservices.uiagent",
+            @"com.apple.controlcenter",
+            @"com.apple.systemuiserver",
+            @"com.apple.dock",
+            @"com.apple.windowmanager",
+            @"com.apple.siri",
+            @"com.apple.siri.launcher",
+            @"com.apple.screensaver.engine",
+            @"com.apple.airplayuiagent",
+            @"com.apple.wifi.wifiagent",
+            @"com.apple.textinputmenuagent",
+            @"com.apple.textinputswitcher",
+            @"com.apple.accessibilityuiserver",
+            @"com.apple.wallpaper.agent",
+            @"com.apple.corelocationagent",
+            @"com.apple.softwareupdatenotificationmanager",
+            @"com.apple.keychain-circle-notification",
+            @"com.apple.storeuid",
+            @"com.apple.powerchime",
+            @"com.apple.apps.launcher",
+            @"com.apple.exposelauncher",
+        ]];
+    });
+    if ([excludedIds containsObject:lowerId]) return YES;
+    if ([lowerPath hasSuffix:@".xpc"] || [lowerPath hasSuffix:@".appex"] ||
+        [lowerPath hasSuffix:@".framework"] || [lowerPath hasSuffix:@".bundle"]) {
+        return YES;
+    }
+    if ([lowerPath containsString:@"/contents/helpers/"] ||
+        [lowerPath containsString:@"/contents/frameworks/"] ||
+        [lowerPath containsString:@"/contents/plugins/"] ||
+        [lowerPath containsString:@"/contents/xpcservices/"] ||
+        [lowerPath containsString:@"/contents/library/"]) {
+        return YES;
+    }
+    if ([lowerPath hasPrefix:@"/usr/"] || [lowerPath hasPrefix:@"/bin/"] || [lowerPath hasPrefix:@"/sbin/"]) {
+        return YES;
+    }
+    // /System/Library/* houses Spotlight, NotificationCenter, loginwindow,
+    // UnmountAssistantAgent, Dock, ControlCenter, etc. Only Finder is a real user app.
+    if ([lowerPath hasPrefix:@"/system/library/"] && ![lowerId isEqualToString:@"com.apple.finder"]) {
+        return YES;
+    }
+    if ([lowerPath containsString:@"/library/application support/"]) {
+        return YES;
+    }
+    return NO;
+}
+static BOOL isNonAppMacProcess(NSRunningApplication *app) {
+    if (!app) return YES;
+    if (app.activationPolicy == NSApplicationActivationPolicyProhibited) return YES;
+    NSString *bundleId = app.bundleIdentifier ?: @"";
+    NSString *path = app.bundleURL.path ?: executablePathForApp(app);
+    if (isNonAppBundleOrPath(bundleId, path)) return YES;
+    if (app.activationPolicy != NSApplicationActivationPolicyRegular) {
+        if ([bundleId.lowercaseString hasPrefix:@"com.apple."]) return YES;
+        NSString *userAppsPrefix = [NSHomeDirectory() stringByAppendingString:@"/Applications/"];
+        BOOL inAppsFolder = [path hasPrefix:@"/Applications/"] ||
+                            [path hasPrefix:@"/System/Applications/"] ||
+                            [path hasPrefix:userAppsPrefix];
+        if (!inAppsFolder) return YES;
+    }
+    return NO;
 }
 // Step 4: title of the frontmost app's window, via
 // CGWindowListCopyWindowInfo. The on-screen list is front-to-back, so
@@ -102,18 +309,107 @@ char *preelock_apps(void) {
             NSMutableArray *apps = [NSMutableArray array];
             for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
                 if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+                if (isNonAppMacProcess(app)) continue;
                 // Step 4: processes without a bundle id (raw executables,
                 // dev binaries) are identified by their executable path,
                 // so they can be picked and matched by path/folder rules.
                 NSString *exe = executablePathForApp(app);
                 NSString *ident = app.bundleIdentifier.length ? app.bundleIdentifier : exe;
                 if (ident.length == 0) continue;
-                NSString *name = displayNameForApp(app) ?: [exe lastPathComponent];
+                NSString *name = displayNameForApp(app);
+                if (name.length == 0) name = cleanDisplayName([exe lastPathComponent]);
                 [apps addObject:@{@"id":ident, @"name":name ?: @""}];
             }
             result = json(apps);
         });
         return result;
+    }
+}
+static BOOL isUtilityOrHelperApp(NSString *ident, NSString *name, NSString *resolvedPath) {
+    NSString *lowerId = (ident ?: @"").lowercaseString;
+    NSString *lowerName = (name ?: @"").lowercaseString;
+    NSString *lowerResolved = (resolvedPath ?: @"").lowercaseString;
+    // Skip symlinks in /Applications that point into CLI/dev toolchains
+    // (e.g. /opt/anaconda3), while keeping Cryptex-backed system apps (e.g. Safari).
+    if ([lowerResolved hasPrefix:@"/opt/"] ||
+        [lowerResolved containsString:@"/anaconda"] ||
+        [lowerResolved containsString:@"/miniconda"]) {
+        return YES;
+    }
+    if ([lowerId hasPrefix:@"org.python."] || [lowerId hasPrefix:@"com.anaconda."]) return YES;
+    for (NSString *word in @[@"uninstall", @"control panels setup", @"utility", @"speed test", @"remote monitor", @"proxy generator"]) {
+        if ([lowerName containsString:word]) return YES;
+    }
+    return NO;
+}
+static void scanInstalledAppsInDir(NSString *dir, int maxDepth, int depth, BOOL isSystemRoot, NSMutableDictionary<NSString *, NSDictionary *> *byLowerId) {
+    if (depth > maxDepth) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+    if (!items) return;
+    for (NSString *item in items) {
+        if ([item hasPrefix:@"."]) continue;
+        NSString *fullPath = [dir stringByAppendingPathComponent:item];
+        if ([item.lowercaseString hasSuffix:@".app"]) {
+            NSString *resolvedPath = [fullPath stringByResolvingSymlinksInPath] ?: fullPath;
+            NSBundle *bundle = [NSBundle bundleWithPath:resolvedPath] ?: [NSBundle bundleWithPath:fullPath];
+            NSString *ident = bundle.bundleIdentifier ?: @"";
+            if (ident.length == 0) continue;
+            NSDictionary *info = bundle.infoDictionary ?: @{};
+            if ([info[@"LSBackgroundOnly"] boolValue]) continue;
+            if (isSystemRoot && [info[@"LSUIElement"] boolValue]) continue;
+            if (isNonAppBundleOrPath(ident, resolvedPath) || isNonAppBundleOrPath(ident, fullPath)) continue;
+            NSString *name = displayNameForBundlePath(fullPath, bundle);
+            if (name.length == 0) name = displayNameForBundlePath(resolvedPath, bundle);
+            if (name.length == 0) continue;
+            if (isUtilityOrHelperApp(ident, name, resolvedPath)) continue;
+            NSString *key = ident.lowercaseString;
+            if (!byLowerId[key]) {
+                byLowerId[key] = @{@"id": ident, @"name": name};
+            }
+            continue;
+        }
+        // Never descend into Utilities or Python toolchain folders.
+        NSString *lowerItem = item.lowercaseString;
+        if ([lowerItem isEqualToString:@"utilities"] || [lowerItem hasPrefix:@"python "] || [lowerItem isEqualToString:@"blackmagic raw"]) {
+            continue;
+        }
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:fullPath isDirectory:&isDir] && isDir) {
+            scanInstalledAppsInDir(fullPath, maxDepth, depth + 1, isSystemRoot, byLowerId);
+        }
+    }
+}
+char *preelock_installed_apps(void) {
+    @autoreleasepool {
+        NSMutableDictionary<NSString *, NSDictionary *> *byLowerId = [NSMutableDictionary dictionary];
+        scanInstalledAppsInDir(@"/Applications", 1, 0, NO, byLowerId);
+        scanInstalledAppsInDir([NSHomeDirectory() stringByAppendingPathComponent:@"Applications"], 2, 0, NO, byLowerId);
+        // Only direct top-level /System/Applications (excludes /System/Applications/Utilities).
+        scanInstalledAppsInDir(@"/System/Applications", 0, 0, YES, byLowerId);
+        onMain(^{
+            for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+                if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+                if (isNonAppMacProcess(app)) continue;
+                NSString *exe = executablePathForApp(app);
+                NSString *ident = app.bundleIdentifier.length ? app.bundleIdentifier : exe;
+                if (ident.length == 0) continue;
+                NSString *key = ident.lowercaseString;
+                if (byLowerId[key]) continue;
+                NSString *name = displayNameForApp(app);
+                if (name.length == 0) name = cleanDisplayName([exe lastPathComponent]);
+                if (name.length == 0) continue;
+                NSString *bundlePath = app.bundleURL.path ?: exe;
+                if (isUtilityOrHelperApp(ident, name, bundlePath)) continue;
+                byLowerId[key] = @{@"id": ident, @"name": name};
+            }
+        });
+        NSArray<NSDictionary *> *sorted = [byLowerId.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSComparisonResult cmp = [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+            if (cmp != NSOrderedSame) return cmp;
+            return [a[@"id"] caseInsensitiveCompare:b[@"id"]];
+        }];
+        return json(sorted);
     }
 }
 char *preelock_sample(void) {
@@ -133,6 +429,9 @@ char *preelock_sample(void) {
             boolean_t asleep = CGDisplayIsAsleep(CGMainDisplayID());
             NSDictionary *sessionDict = CFBridgingRelease(CGSessionCopyCurrentDictionary());
             BOOL locked = [sessionDict[@"CGSSessionScreenIsLocked"] boolValue];
+            BOOL isLoginOrScreensaver = [ident isEqualToString:@"com.apple.loginwindow"] ||
+                                        [ident isEqualToString:@"com.apple.ScreenSaver.Engine"];
+            BOOL systemUi = isNonAppMacProcess(app);
             result = json(@{
                 @"id": ident ?: @"",
                 @"name":displayNameForApp(app) ?: @"",
@@ -141,7 +440,8 @@ char *preelock_sample(void) {
                 @"path":path ?: @"",
                 @"title":frontmostWindowTitle(app.processIdentifier),
                 @"display_asleep": (asleep != 0) ? (id)kCFBooleanTrue : (id)kCFBooleanFalse,
-                @"screen_locked": (locked != 0 || [ident isEqualToString:@"com.apple.loginwindow"]) ? (id)kCFBooleanTrue : (id)kCFBooleanFalse
+                @"screen_locked": (locked != 0 || isLoginOrScreensaver) ? (id)kCFBooleanTrue : (id)kCFBooleanFalse,
+                @"system_ui": systemUi ? (id)kCFBooleanTrue : (id)kCFBooleanFalse
             });
         });
         return result;
@@ -226,17 +526,27 @@ static BOOL looksLikeAddress(NSString *value) {
     }
     return YES;
 }
+// Headless entry point (`--background`, `--attention`).
+//
+// It deliberately does NOTHING. The old implementation called
+// TransformProcessType and [NSApplication sharedApplication] to "hide" the
+// process; both check the process in with LaunchServices as an application
+// and created the second com.preelock.desktop identity described above. A
+// process that never creates an NSApplication is already invisible to the
+// Dock, Cmd-Tab, the Force Quit list and LaunchServices' per-bundle-id
+// instance resolution, while still being able to use NSWorkspace,
+// UNUserNotificationCenter, AVFoundation/Vision, Accessibility and Apple
+// Events — every native API the engine needs (verified with the native
+// probe, `npm run native:probe`).
+//
+// Do not "restore" an activation-policy call here. There is no policy to set:
+// activation policies only exist for processes that have an application
+// identity, and this process must not have one.
 void preelock_init_background_daemon(void) {
     @autoreleasepool {
-        ProcessSerialNumber psn = { 0, kCurrentProcess };
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        TransformProcessType(&psn, kProcessTransformToBackgroundApplication);
-#pragma clang diagnostic pop
-        onMain(^{
-            [NSApplication sharedApplication];
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
-        });
+        vyHeadlessMode = YES;
+        vyLifecycleLog(@"event=headless_identity mode_clean=%d pid=%d",
+                       preelock_headless_identity_violation() == 0 ? 1 : 0, getpid());
     }
 }
 void preelock_redirect_safari_blocked(void) {
@@ -279,6 +589,30 @@ static NSString *axAddressBar(AXUIElementRef element, int depth, int *budget) {
     CFRelease(raw);
     return found;
 }
+static BOOL axIsInsideWebArea(AXUIElementRef element) {
+    if (element == NULL) return NO;
+    AXUIElementRef current = element;
+    CFRetain(current);
+    for (int depth = 0; depth < 24; depth++) {
+        NSString *role = axStringAttr(current, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXWebArea"]) {
+            CFRelease(current);
+            return YES;
+        }
+        CFTypeRef parent = NULL;
+        if (AXUIElementCopyAttributeValue(current, kAXParentAttribute, &parent) != kAXErrorSuccess || !parent) {
+            break;
+        }
+        CFRelease(current);
+        if (CFGetTypeID(parent) != AXUIElementGetTypeID()) {
+            CFRelease(parent);
+            return NO;
+        }
+        current = (AXUIElementRef)parent;
+    }
+    CFRelease(current);
+    return NO;
+}
 char *preelock_web_sample(void) {
     @autoreleasepool {
         __block pid_t pid = 0;
@@ -301,24 +635,33 @@ char *preelock_web_sample(void) {
         NSString *url = @"";
         CFTypeRef window = NULL;
         if (AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute, &window) == kAXErrorSuccess && window) {
-            int budget = 600;
+            int budget = 2000;
             url = axURLFromWebArea((AXUIElementRef)window, 0, &budget);
-            if (url.length == 0) {
+            NSString *lower = url.lowercaseString;
+            BOOL hasWebUrl = [lower hasPrefix:@"http://"] || [lower hasPrefix:@"https://"];
+            if (!hasWebUrl) {
                 // IMPORTANT: Never sample the address bar if keyboard focus is in
-                // an edit field / address bar. When typing, autocomplete suggestions
-                // and search history appear before navigation is committed.
+                // the browser's address bar / chrome input. When typing, autocomplete
+                // suggestions and search history appear before navigation is committed.
+                // However, when /etc/hosts or the DNS proxy cuts a blocked site's
+                // connection, AXWebArea shows chrome-error://chromewebdata/ while the
+                // address bar holds the blocked domain.
                 BOOL editingAddress = NO;
                 CFTypeRef focusedEl = NULL;
                 if (AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &focusedEl) == kAXErrorSuccess && focusedEl) {
                     NSString *role = axStringAttr((AXUIElementRef)focusedEl, kAXRoleAttribute);
-                    if ([role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"]) {
+                    if (([role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"]) &&
+                        !axIsInsideWebArea((AXUIElementRef)focusedEl)) {
                         editingAddress = YES;
                     }
                     CFRelease(focusedEl);
                 }
                 if (!editingAddress) {
                     int barBudget = 400;
-                    url = axAddressBar((AXUIElementRef)window, 0, &barBudget);
+                    NSString *barUrl = axAddressBar((AXUIElementRef)window, 0, &barBudget);
+                    if (barUrl.length > 0) {
+                        url = barUrl;
+                    }
                 }
             }
             CFRelease(window);
@@ -332,44 +675,92 @@ char *preelock_web_sample(void) {
 // The extension is the normal in-tab enforcement, but a block must also hold
 // with no extension installed. If the Apple Events sweep could not replace
 // the tab (no Automation consent, or a browser that refuses scripting) the
-// page is left running — a YouTube tab keeps playing from its service-worker
-// shell while /etc/hosts and the packet filter cut its network, so the user
-// only sees notifications. This closes exactly that tab, and only when all of
-// the following hold: Preelock has Accessibility trust (already required for
-// website identification), the browser is the frontmost app, the focused page
-// really is the blocked host, and the keyboard focus is not in a text field.
-// One Cmd+W is posted to the browser, the same action the Windows build
-// takes for a blocked tab; nothing is read, typed, or copied.
+// page is left running or shows an error page — a YouTube tab keeps playing
+// from its service-worker shell while /etc/hosts and the packet filter cut
+// its network. Instead of closing the tab, navigate that frontmost tab
+// in-place to Preelock's local /blocked page using Accessibility + Cmd+L, and
+// only when all of the following hold: Preelock has Accessibility trust, the
+// browser is the frontmost app, the focused page really is the blocked host,
+// and the keyboard focus is not in browser chrome (e.g. typing in the
+// address bar). Nothing touches the user's clipboard.
 static BOOL hostMatchesBlocked(NSString *url, NSString *blocked) {
     if (url.length == 0 || blocked.length == 0) return NO;
-    NSString *host = [NSURL URLWithString:url].host.lowercaseString;
+    NSString *trimmed = [url stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length == 0) return NO;
+    NSString *candidate = [trimmed containsString:@"://"] ? trimmed : [@"https://" stringByAppendingString:trimmed];
+    NSURL *parsed = [NSURL URLWithString:candidate];
+    NSString *scheme = parsed.scheme.lowercaseString;
+    if (!([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) return NO;
+    NSString *host = parsed.host.lowercaseString;
+    if ([host hasSuffix:@"."]) host = [host substringToIndex:host.length - 1];
     NSString *bare = blocked.lowercaseString;
+    if ([bare hasSuffix:@"."]) bare = [bare substringToIndex:bare.length - 1];
     if (host.length == 0 || bare.length == 0) return NO;
     return [host isEqualToString:bare] || [host hasSuffix:[@"." stringByAppendingString:bare]];
 }
-static void postCommandW(void) {
-    CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)13, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)13, false);
+static BOOL isFrontmostBundle(NSString *wantedLower) {
+    __block NSString *frontId = @"";
+    onMain(^{
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (app != nil) {
+            frontId = app.bundleIdentifier ?: @"";
+        }
+    });
+    return wantedLower.length == 0 || [frontId.lowercaseString isEqualToString:wantedLower];
+}
+static void postKey(CGEventSourceRef source, CGKeyCode keyCode, CGEventFlags flags) {
+    CGEventRef down = CGEventCreateKeyboardEvent(source, keyCode, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, keyCode, false);
     if (down != NULL) {
-        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(down, flags);
         CGEventPost(kCGHIDEventTap, down);
         CFRelease(down);
     }
     if (up != NULL) {
-        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, flags);
         CGEventPost(kCGHIDEventTap, up);
         CFRelease(up);
     }
 }
-// Returns 1 when a tab was closed, else why not: 2 no Accessibility trust,
-// 3 the browser is not frontmost, 4 the user is typing, 5 the focused page is
-// not the blocked host. The caller logs the reason so a block that only
-// notifies can be diagnosed from the lifecycle log instead of by guesswork.
-int preelock_close_blocked_tab(const char *blockedHost, const char *bundleId) {
-    if (blockedHost == NULL || bundleId == NULL) return 0;
+static void postUnicodeString(CGEventSourceRef source, NSString *text) {
+    NSUInteger len = text.length;
+    NSUInteger offset = 0;
+    const NSUInteger chunkLimit = 16;
+    UniChar buf[16];
+    while (offset < len) {
+        NSUInteger chunk = len - offset;
+        if (chunk > chunkLimit) chunk = chunkLimit;
+        [text getCharacters:buf range:NSMakeRange(offset, chunk)];
+        CGEventRef down = CGEventCreateKeyboardEvent(source, 0, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(source, 0, false);
+        if (down != NULL) {
+            CGEventSetFlags(down, 0);
+            CGEventKeyboardSetUnicodeString(down, (UniCharCount)chunk, buf);
+            CGEventPost(kCGHIDEventTap, down);
+            CFRelease(down);
+        }
+        if (up != NULL) {
+            CGEventSetFlags(up, 0);
+            CGEventKeyboardSetUnicodeString(up, (UniCharCount)chunk, buf);
+            CGEventPost(kCGHIDEventTap, up);
+            CFRelease(up);
+        }
+        offset += chunk;
+        if (offset < len) {
+            usleep(2000);
+        }
+    }
+}
+// Returns 1 when the tab was redirected, else why not: 2 no Accessibility trust,
+// 3 the browser is not frontmost, 4 the user is typing in browser chrome,
+// 5 the focused page is not the blocked host, 6 address bar did not focus.
+int preelock_redirect_blocked_tab(const char *blockedHost, const char *bundleId, const char *redirectUrl) {
+    if (blockedHost == NULL || bundleId == NULL || redirectUrl == NULL || redirectUrl[0] == '\0') return 0;
     if (!AXIsProcessTrusted()) return 2;
     NSString *blocked = [NSString stringWithUTF8String:blockedHost];
     NSString *wanted = [NSString stringWithUTF8String:bundleId].lowercaseString;
+    NSString *target = [NSString stringWithUTF8String:redirectUrl];
+    if (blocked.length == 0 || target.length == 0) return 0;
     __block pid_t pid = 0;
     __block NSString *frontId = @"";
     onMain(^{
@@ -388,27 +779,92 @@ int preelock_close_blocked_tab(const char *blockedHost, const char *bundleId) {
     CFTypeRef focusedElement = NULL;
     if (AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &focusedElement) == kAXErrorSuccess && focusedElement) {
         NSString *role = axStringAttr((AXUIElementRef)focusedElement, kAXRoleAttribute);
-        BOOL editing = [role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"] ||
+        BOOL isText = [role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"] ||
             [role isEqualToString:@"AXTextArea"];
+        BOOL editingChrome = isText && !axIsInsideWebArea((AXUIElementRef)focusedElement);
         CFRelease(focusedElement);
-        if (editing) {
+        if (editingChrome) {
             CFRelease(application);
             return 4;
         }
     }
     int reason = 5;
+    BOOL matched = NO;
     CFTypeRef window = NULL;
     if (AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute, &window) == kAXErrorSuccess && window) {
         int budget = 600;
         NSString *current = axURLFromWebArea((AXUIElementRef)window, 0, &budget);
-        if (hostMatchesBlocked(current, blocked)) {
-            postCommandW();
-            reason = 1;
+        NSString *lower = current.lowercaseString;
+        if (![lower hasPrefix:@"http://"] && ![lower hasPrefix:@"https://"]) {
+            int barBudget = 400;
+            NSString *barUrl = axAddressBar((AXUIElementRef)window, 0, &barBudget);
+            if (barUrl.length > 0) {
+                current = barUrl;
+            }
         }
+        matched = hostMatchesBlocked(current, blocked);
         CFRelease(window);
     }
+    if (!matched) {
+        CFRelease(application);
+        return reason;
+    }
+
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    postKey(source, (CGKeyCode)kVK_ANSI_L, kCGEventFlagMaskCommand);
+    BOOL addressBarFocused = NO;
+    for (int attempt = 0; attempt < 6; attempt++) {
+        usleep(25000);
+        if (!isFrontmostBundle(wanted)) {
+            if (source) CFRelease(source);
+            CFRelease(application);
+            return 3;
+        }
+        CFTypeRef foc = NULL;
+        if (AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &foc) == kAXErrorSuccess && foc) {
+            NSString *role = axStringAttr((AXUIElementRef)foc, kAXRoleAttribute);
+            BOOL isBar = ([role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"]) &&
+                !axIsInsideWebArea((AXUIElementRef)foc);
+            CFRelease(foc);
+            if (isBar) {
+                addressBarFocused = YES;
+                break;
+            }
+        }
+    }
+    if (!addressBarFocused) {
+        if (source) CFRelease(source);
+        CFRelease(application);
+        return 6;
+    }
+    postKey(source, (CGKeyCode)kVK_ANSI_A, kCGEventFlagMaskCommand);
+    usleep(5000);
+    postKey(source, (CGKeyCode)kVK_Delete, 0);
+    usleep(5000);
+    postUnicodeString(source, target);
+    usleep(20000);
+    if (!isFrontmostBundle(wanted)) {
+        if (source) CFRelease(source);
+        CFRelease(application);
+        return 3;
+    }
+    CFTypeRef focCheck = NULL;
+    BOOL stillBar = NO;
+    if (AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute, &focCheck) == kAXErrorSuccess && focCheck) {
+        NSString *role = axStringAttr((AXUIElementRef)focCheck, kAXRoleAttribute);
+        stillBar = ([role isEqualToString:@"AXTextField"] || [role isEqualToString:@"AXComboBox"]) &&
+            !axIsInsideWebArea((AXUIElementRef)focCheck);
+        CFRelease(focCheck);
+    }
+    if (!stillBar) {
+        if (source) CFRelease(source);
+        CFRelease(application);
+        return 6;
+    }
+    postKey(source, (CGKeyCode)kVK_Return, 0);
+    if (source) CFRelease(source);
     CFRelease(application);
-    return reason;
+    return 1;
 }
 
 // Authoritative, un-cached query of macOS Accessibility trust state from WindowServer / TCC daemon.
@@ -453,6 +909,7 @@ void preelock_request_camera(void) { [AVCaptureDevice requestAccessForMediaType:
 @property AVCaptureSession *session;
 @property dispatch_queue_t queue;
 @property NSString *status;
+@property BOOL starting;
 @property double lastFrame;
 @property double lastSeen;
 @end
@@ -460,52 +917,121 @@ void preelock_request_camera(void) { [AVCaptureDevice requestAccessForMediaType:
 - (instancetype)init { if ((self=[super init])) { _queue=dispatch_queue_create("com.preelock.camera", DISPATCH_QUEUE_SERIAL); _status=@"off"; } return self; }
 - (void)captureOutput:(AVCaptureOutput *)output didOutputSampleBuffer:(CMSampleBufferRef)buffer fromConnection:(AVCaptureConnection *)connection {
     (void)output; (void)connection;
-    double now = NSProcessInfo.processInfo.systemUptime;
-    if (now-self.lastFrame < 1) return;
-    self.lastFrame=now;
-    CVPixelBufferRef frame=CMSampleBufferGetImageBuffer(buffer);
-    if (!frame) return;
-    VNDetectHumanRectanglesRequest *request=[VNDetectHumanRectanglesRequest new]; request.upperBodyOnly=YES;
-    VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCVPixelBuffer:frame options:@{}];
-    NSError *error=nil;
-    BOOL ok=[handler performRequests:@[request] error:&error];
-    if (!ok) { self.status=@"analysis_error"; return; }
-    BOOL present=NO;
-    for (VNHumanObservation *person in request.results) { if (person.confidence >= 0.6) present=YES; }
-    if (present) self.lastSeen=now;
-    self.status=present ? @"person_detected" : (now-self.lastSeen >= 30 ? @"extended_absence" : @"person_not_detected");
+    @autoreleasepool {
+        CVPixelBufferRef frame=CMSampleBufferGetImageBuffer(buffer);
+        if (!frame) return;
+        double now = NSProcessInfo.processInfo.systemUptime;
+        @synchronized (self) {
+            if (!self.session) return;
+            if (self.lastFrame > 0 && now-self.lastFrame < 0.5) return;
+            self.lastFrame=now;
+        }
+        VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCVPixelBuffer:frame options:@{}];
+        BOOL present=NO;
+        BOOL anyOk=NO;
+        // Primary check: face detection works reliably at desk/webcam distances,
+        // close-up framing, and seated postures where torso-only detectors drop out.
+        VNDetectFaceRectanglesRequest *faceRequest=[VNDetectFaceRectanglesRequest new];
+        NSError *faceError=nil;
+        if ([handler performRequests:@[faceRequest] error:&faceError]) {
+            anyOk=YES;
+            for (VNFaceObservation *face in faceRequest.results) {
+                if (face.confidence >= 0.45f) { present=YES; break; }
+            }
+        }
+        // Fallback: upper-body detection still catches a user looking down at notes
+        // or turned briefly so their face is not squarely visible.
+        if (!present) {
+            VNDetectHumanRectanglesRequest *humanRequest=[VNDetectHumanRectanglesRequest new];
+            humanRequest.upperBodyOnly=YES;
+            NSError *humanError=nil;
+            if ([handler performRequests:@[humanRequest] error:&humanError]) {
+                anyOk=YES;
+                for (VNHumanObservation *person in humanRequest.results) {
+                    if (person.confidence >= 0.50f) { present=YES; break; }
+                }
+            }
+        }
+        @synchronized (self) {
+            if (!self.session) return;
+            if (!anyOk) { self.status=@"analysis_error"; return; }
+            if (present) self.lastSeen=now;
+            self.status=present ? @"person_detected" : (now-self.lastSeen >= 30 ? @"extended_absence" : @"person_not_detected");
+        }
+    }
 }
 @end
 static VYCamera *camera;
 static VYCamera *getCamera(void) { static dispatch_once_t once; dispatch_once(&once, ^{ camera=[VYCamera new]; }); return camera; }
 int preelock_camera_start(void) {
     if (preelock_camera_permission()!=AVAuthorizationStatusAuthorized) return 0;
-    VYCamera *c=getCamera(); __block BOOL ok=NO;
-    dispatch_sync(c.queue, ^{
-        if (c.session.isRunning) { ok=YES; return; }
-        AVCaptureDevice *device=[AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
-        if (!device) { c.status=@"no_camera"; return; }
-        NSError *error=nil; AVCaptureDeviceInput *input=[AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
-        AVCaptureSession *session=[AVCaptureSession new]; session.sessionPreset=AVCaptureSessionPreset640x480;
-        AVCaptureVideoDataOutput *output=[AVCaptureVideoDataOutput new]; output.alwaysDiscardsLateVideoFrames=YES;
-        if (!input || ![session canAddInput:input] || ![session canAddOutput:output]) { c.status=@"camera_unavailable"; return; }
-        [session addInput:input]; [session addOutput:output]; [output setSampleBufferDelegate:c queue:c.queue];
-        c.lastSeen=NSProcessInfo.processInfo.systemUptime; c.lastFrame=0; c.status=@"starting"; c.session=session;
-        [session startRunning]; ok=session.isRunning;
-        if (!ok) c.status=@"camera_unavailable";
-    }); return ok;
+    VYCamera *c=getCamera();
+    AVCaptureSession *stale=nil;
+    @synchronized (c) {
+        if (c.session && c.session.isRunning) return 1;
+        stale=c.session;
+        c.session=nil;
+    }
+    if (stale) [stale stopRunning];
+    AVCaptureDevice *device=[AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (!device) {
+        @synchronized (c) { c.status=@"no_camera"; }
+        return 0;
+    }
+    NSError *error=nil;
+    AVCaptureDeviceInput *input=[AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
+    AVCaptureSession *session=[AVCaptureSession new];
+    if ([session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+        session.sessionPreset=AVCaptureSessionPreset640x480;
+    } else if ([session canSetSessionPreset:AVCaptureSessionPresetMedium]) {
+        session.sessionPreset=AVCaptureSessionPresetMedium;
+    }
+    AVCaptureVideoDataOutput *output=[AVCaptureVideoDataOutput new];
+    output.alwaysDiscardsLateVideoFrames=YES;
+    if (!input || ![session canAddInput:input] || ![session canAddOutput:output]) {
+        @synchronized (c) { c.status=@"camera_unavailable"; }
+        return 0;
+    }
+    [session addInput:input];
+    [session addOutput:output];
+    [output setSampleBufferDelegate:c queue:c.queue];
+    @synchronized (c) {
+        c.lastSeen=NSProcessInfo.processInfo.systemUptime;
+        c.lastFrame=0;
+        c.status=@"starting";
+        c.starting=YES;
+        c.session=session;
+    }
+    [session startRunning];
+    BOOL ok=session.isRunning;
+    @synchronized (c) {
+        c.starting=NO;
+        if (!ok && c.session==session) {
+            c.session=nil;
+            c.status=@"camera_unavailable";
+        }
+    }
+    return ok;
 }
 void preelock_camera_stop(void) {
-    VYCamera *c=getCamera(); dispatch_sync(c.queue, ^{ [c.session stopRunning]; c.session=nil; c.status=@"off"; });
+    VYCamera *c=getCamera();
+    AVCaptureSession *old=nil;
+    @synchronized (c) {
+        old=c.session;
+        c.session=nil;
+        c.starting=NO;
+        c.status=@"off";
+    }
+    if (old) [old stopRunning];
 }
 char *preelock_camera_status(void) {
-    VYCamera *c=getCamera(); __block char *result;
-    dispatch_sync(c.queue, ^{
-        NSString *status=c.status;
-        if (c.session && !c.session.isRunning) status=@"camera_interrupted";
-        else if (c.session && NSProcessInfo.processInfo.systemUptime-(c.lastFrame>0 ? c.lastFrame : c.lastSeen)>10) status=@"camera_stalled";
-        result=strdup(status.UTF8String);
-    }); return result;
+    VYCamera *c=getCamera();
+    @synchronized (c) {
+        NSString *status=c.status ?: @"off";
+        if (c.session && !c.starting && !c.session.isRunning) status=@"camera_interrupted";
+        else if (c.session && !c.starting && NSProcessInfo.processInfo.systemUptime-(c.lastFrame>0 ? c.lastFrame : c.lastSeen)>10) status=@"camera_stalled";
+        return strdup(status.UTF8String);
+    }
 }
 void preelock_free(char *data) { free(data); }
 
@@ -554,6 +1080,25 @@ char *preelock_login(int enabled) {
                     [NSBundle.mainBundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"];
                 if (enabled && !bundled) {
                     message = @"Open at login is available in the installed app.";
+                    return;
+                }
+                // A login item is registered by *bundle identifier* and the
+                // system resolves it at launch. Registering a copy that is not
+                // in an Applications folder (a build tree, a DMG mount, a
+                // ~/Downloads extract) makes the next login start a second
+                // com.preelock.desktop bundle beside the installed one: two
+                // Dock icons, one of which loses the single-instance lock and
+                // looks frozen. Only an installed bundle may register itself.
+                NSString *bundlePath = NSBundle.mainBundle.bundleURL.path;
+                NSString *userApplications =
+                    [NSHomeDirectory() stringByAppendingString:@"/Applications/"];
+                BOOL installed =
+                    [bundlePath hasPrefix:@"/Applications/"] ||
+                    [bundlePath hasPrefix:@"/System/Applications/"] ||
+                    [bundlePath hasPrefix:userApplications];
+                if (enabled && !installed) {
+                    message = @"Open at login needs the copy of Preelock in your Applications "
+                              @"folder. Move Preelock.app to Applications and open it from there.";
                     return;
                 }
                 NSError *error = nil;
@@ -634,8 +1179,32 @@ static void vyWritePendingNotificationClick(NSString *correlation, NSString *req
 @end
 @implementation VYAlerts
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(UNNotification *)notification withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler {
-    (void)center; (void)notification;
-    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList | UNNotificationPresentationOptionSound);
+    (void)center;
+    // macOS only asks the app when the app is FRONTMOST; otherwise it shows
+    // the banner itself. Logging the answer is what makes "the notification
+    // arrived but never popped" debuggable (2026-11-29).
+    vyLifecycleLog(@"event=notification_present pid=%d ident=%@ active=%d",
+                   getpid(), notification.request.identifier ?: @"-",
+                   (int)(NSApp != nil && NSApp.isActive));
+    // Foreground presentation options. `list` is deliberately NOT returned:
+    // it means "put it in Notification Center", and with `list` present macOS
+    // satisfied the request by filing the notification — which is exactly the
+    // report from users closing the app during a session: the sound played and
+    // the message was waiting in Notification Center, but nothing ever popped.
+    // The notification still reaches Notification Center, because that is the
+    // delivery destination (`Delivering ... to [.alert .lockScreen
+    // .notificationCenter]`), not a presentation option of the app.
+    // Never return `none`: that silently files the notification.
+    //
+    // HONEST LIMIT, measured on macOS 26 (2026-11-29): this answer is only
+    // honoured when Preelock is NOT the active app. With Preelock frontmost,
+    // macOS consults the delegate (`event=notification_present active=1`),
+    // logs `Presenting deferred`, and then shows nothing — for `.banner` and
+    // for `.alert` alike. That is why the close-refused message is also
+    // delivered inside the window (see `AppNotice` / `preelock-notice`):
+    // refusing a close only ever happens while the user is in the app, so an
+    // OS banner can never be the channel that reaches them.
+    completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound);
 }
 // The GUI owns this delegate. Notification Center activates or cold-launches
 // the GUI before delivering the response, so the callback only persists the
@@ -660,6 +1229,7 @@ static void vyWritePendingNotificationClick(NSString *correlation, NSString *req
 // delivered after the GUI owns the application identity.
 void preelock_install_notification_delegate(void) {
     if (!vyIsBundledApp()) return;
+    vyWarnIfHeadlessIdentityLeaked("install_notification_delegate");
     static VYAlerts *delegate;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -669,7 +1239,29 @@ void preelock_install_notification_delegate(void) {
     });
 }
 
-void preelock_notify_ctx(const char *identifier, const char *kind, const char *title, const char *body) {
+/// Post a notification and stay alive until the notification centre answers.
+///
+/// A short-lived process (the CLI, anything that posts and then exits) must
+/// use this. `addNotificationRequest:` returns as soon as the request is
+/// handed to XPC, but `usernoted` validates the *sender* by pid when it
+/// processes it. If the process already exited, that lookup fails — seen
+/// directly in the system log as `SecTaskLoadEntitlements: failed to get
+/// cs_flags, error=3` (ESRCH, "No such process") — and the notification is
+/// dropped although the call reported success. Long-lived processes (the GUI,
+/// the background engine) are unaffected, which is why only `--test-notify`
+/// was silently broken.
+///
+/// `wait_ms == 0` keeps the original fire-and-forget behaviour. Waiting runs
+/// the main run loop, which is what drains the main queue where the completion
+/// handler is delivered; off the main thread there is no run loop to service,
+/// so it falls back to a bounded sleep that still keeps the pid alive long
+/// enough to be validated.
+///
+/// Returns 0 accepted, 1 rejected by the notification centre, -1 no reply
+/// before the deadline, -2 not a bundled app (osascript fallback used).
+static int preelock_notify_inner(const char *identifier, const char *kind,
+                                 const char *title, const char *body,
+                                 int wait_ms, char *error_out, size_t error_cap) {
     BOOL bundled = NSBundle.mainBundle.bundleIdentifier != nil &&
         [NSBundle.mainBundle.bundleURL.pathExtension.lowercaseString isEqualToString:@"app"];
     if (!bundled) {
@@ -685,7 +1277,7 @@ void preelock_notify_ctx(const char *identifier, const char *kind, const char *t
             task.arguments = @[@"-e", script];
             [task launch];
         }
-        return;
+        return -2;
     }
     UNMutableNotificationContent *content = [UNMutableNotificationContent new];
     content.title = [NSString stringWithUTF8String:title ? title : "Preelock"];
@@ -700,12 +1292,57 @@ void preelock_notify_ctx(const char *identifier, const char *kind, const char *t
     // stacking a duplicate banner; a missing one falls back to a unique id.
     NSString *requestId = (identifier && identifier[0]) ? [NSString stringWithUTF8String:identifier] : NSUUID.UUID.UUIDString;
     UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:requestId content:content trigger:nil];
+    __block int outcome = -1;
+    __block NSString *failure = nil;
+    dispatch_semaphore_t done = wait_ms > 0 ? dispatch_semaphore_create(0) : NULL;
     [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:request withCompletionHandler:^(NSError *error) {
         if (error) {
-            NSLog(@"Preelock notification unavailable: %@", error.localizedDescription);
+            failure = error.localizedDescription ?: @"unknown error";
+            outcome = 1;
+            NSLog(@"Preelock notification unavailable: %@", failure);
+        } else {
+            outcome = 0;
         }
+        if (done) dispatch_semaphore_signal(done);
     }];
+    if (wait_ms <= 0) return 0;
+    // Give the reply a chance to arrive. The main queue is only drained by the
+    // main run loop, so this has to pump it when it is running on the main
+    // thread (the CLI does); elsewhere a short sleep still keeps the pid
+    // alive, which is the part that actually decides delivery.
+    const int step_ms = 50;
+    int waited = 0;
+    while (waited < wait_ms) {
+        if (done && dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)step_ms * NSEC_PER_MSEC)) == 0) {
+            break;
+        }
+        if (!done) {
+            usleep((useconds_t)step_ms * 1000);
+        }
+        if ([NSThread isMainThread]) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
+        }
+        waited += step_ms;
+    }
+    if (error_out && error_cap > 0) {
+        NSString *message = failure ?: @"";
+        snprintf(error_out, error_cap, "%s", message.UTF8String ?: "");
+    }
+    return outcome;
 }
+
+void preelock_notify_ctx(const char *identifier, const char *kind, const char *title, const char *body) {
+    preelock_notify_inner(identifier, kind, title, body, 0, NULL, 0);
+}
+
+int preelock_notify_ctx_wait(const char *identifier, const char *kind,
+                             const char *title, const char *body,
+                             int timeout_ms, char *error_out, int error_cap) {
+    return preelock_notify_inner(identifier, kind, title, body,
+                                 timeout_ms > 0 ? timeout_ms : 2000,
+                                 error_out, (size_t)(error_cap > 0 ? error_cap : 0));
+}
+
 void preelock_sound(float volume) {
     if (volume <= 0.0f) return;
     dispatch_block_t play = ^{
@@ -779,6 +1416,7 @@ static NSApplicationTerminateReply vyShouldTerminate(id self, SEL selector, NSAp
 }
 int preelock_install_quit_guard(void (*callback)(void), void (*shutdown)(void)) {
     __block BOOL installed = NO;
+    vyWarnIfHeadlessIdentityLeaked("install_quit_guard");
     onMain(^{
         Class delegateClass = [NSApp.delegate class];
         if (!delegateClass) return;
@@ -790,27 +1428,13 @@ int preelock_install_quit_guard(void (*callback)(void), void (*shutdown)(void)) 
     return installed;
 }
 
-// M2: a tray-only process (Preelock --tray) must not show in the Dock
-// or Cmd-Tab — it is a menu-bar icon only. Accessory policy keeps the
-// NSStatusItem working while removing the Dock tile.
-void preelock_hide_from_dock(void) {
-    onMain(^{
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    });
-}
-
-void preelock_set_prohibited_activation_policy(void) {
-    onMain(^{
-        ProcessSerialNumber psn = { 0, kCurrentProcess };
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        TransformProcessType(&psn, kProcessTransformToBackgroundApplication);
-#pragma clang diagnostic pop
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
-    });
-}
+// There is deliberately no `preelock_hide_from_dock` /
+// `preelock_set_prohibited_activation_policy` any more. Both existed to make a
+// second process of this bundle invisible, and both did the opposite: they
+// created the application identity that puts an icon in the Dock. A second
+// menu-bar process cannot be made invisible — it can only avoid becoming an
+// application in the first place, which is impossible for a Tauri process.
+// The `--tray` handover is therefore gone; see `src-tauri/src/tray.rs`.
 
 void preelock_pump_runloop(double seconds) {
     @autoreleasepool {
@@ -820,6 +1444,7 @@ void preelock_pump_runloop(double seconds) {
 
 // Bring the Preelock GUI application to the foreground over all other apps.
 void preelock_activate_app(void) {
+    vyWarnIfHeadlessIdentityLeaked("activate_app");
     onMain(^{
         if (NSApp) {
             [NSApp unhide:nil];
@@ -849,6 +1474,7 @@ int preelock_gui_request_allows_cold_launch(const char *source) {
 // requests from the Dock, notification center, tray, CLI, and supervisor.
 // Headless callers must not query NSWorkspace to discover or activate the GUI.
 int preelock_request_gui_activation(const char *source, const char *correlation) {
+    vyWarnIfHeadlessIdentityLeaked("request_gui_activation");
     NSString *corr = (correlation && correlation[0]) ? [NSString stringWithUTF8String:correlation] : @"";
     NSString *sourceString = (source && source[0]) ? [NSString stringWithUTF8String:source] : @"unknown";
     NSString *lockPath = [vyDataDirectory() stringByAppendingPathComponent:@"gui.lock"];

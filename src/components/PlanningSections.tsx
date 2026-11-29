@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useAppStore } from '../state/store';
 import { Empty } from './ui';
 import { Dropdown } from './Dropdown';
+import { DateTimePicker, TimePicker } from './DateTimePicker';
 import { SessionCard } from './SessionCard';
 import { AllowanceForm } from './AllowanceForm';
 import {
@@ -543,24 +544,16 @@ export function PlanningSections({
                 </div>
               </fieldset>
               <div className="simple-grid time-grid">
-                <label>
-                  Start time
-                  <input
-                    type="time"
-                    required
-                    value={schedStart}
-                    onChange={(e) => setSchedStart(e.target.value)}
-                  />
-                </label>
-                <label>
-                  End time
-                  <input
-                    type="time"
-                    required
-                    value={schedEnd}
-                    onChange={(e) => setSchedEnd(e.target.value)}
-                  />
-                </label>
+                <TimePicker
+                  label="Start time"
+                  value={schedStart}
+                  onChange={setSchedStart}
+                />
+                <TimePicker
+                  label="End time"
+                  value={schedEnd}
+                  onChange={setSchedEnd}
+                />
                 <label>
                   Total time
                   <input
@@ -761,15 +754,11 @@ export function PlanningSections({
                   placeholder="e.g. Evening deep work"
                 />
               </label>
-              <label>
-                Start at
-                <input
-                  type="datetime-local"
-                  required
-                  value={oneWhen}
-                  onChange={(e) => setOneWhen(e.target.value)}
-                />
-              </label>
+              <DateTimePicker
+                label="Start at"
+                value={oneWhen}
+                onChange={setOneWhen}
+              />
               {oneProblem && (
                 <p className="error small" role="alert">
                   {oneProblem}

@@ -4,6 +4,8 @@ import {
   channelBlockReason,
   channelKeyFromPath,
   compileRules,
+  EXTENSION_STORE_HOSTS,
+  isExtensionStoreUrl,
   extractChannelKey,
   isChannelLivePath,
   isEntertainmentVideo,
@@ -167,6 +169,213 @@ describe('real browser policy rule generation', () => {
       urlBlockedByPolicy('https://www.google.com/search?q=chess', allow),
     ).toBe(true);
     expect(urlBlockedByPolicy('https://www.google.com/', allow)).toBe(false);
+  });
+  it('keeps search engines reachable in an allowlist session', () => {
+    // The reported case: a session that allows only github.com and WhatsApp
+    // must still let the user search from the address bar in Chrome/Comet
+    // (Google), Brave (Brave Search) and any other engine.
+    const policy = {
+      mode: 'allowlist',
+      domains: ['github.com', 'web.whatsapp.com'],
+      keywords: [],
+      extra_blocked: [],
+      exceptions: [],
+    };
+    for (const url of [
+      'https://www.google.com/',
+      'https://www.google.com/webhp?hl=en',
+      'https://www.google.com/search?q=github',
+      'https://www.google.co.in/search?q=github',
+      'https://search.brave.com/',
+      'https://search.brave.com/search?q=github',
+      'https://duckduckgo.com/?q=github',
+      'https://html.duckduckgo.com/html/?q=github',
+      'https://lite.duckduckgo.com/lite/?q=github',
+      'https://www.bing.com/search?q=github',
+      'https://www.startpage.com/sp/search?query=github',
+      'https://www.ecosia.org/search?q=github',
+      'https://www.mojeek.com/search?q=github',
+      'https://www.qwant.com/?q=github',
+      // Comet's new-tab page and its search route.
+      'https://www.perplexity.ai/',
+      'https://www.perplexity.ai/search/github',
+    ])
+      expect(urlBlockedByPolicy(url, policy), url).toBe(false);
+    // The engine's other pages are not a search surface: only the box and
+    // its results routes opened, never the whole site.
+    for (const url of [
+      'https://mail.google.com/mail/u/0/',
+      'https://docs.google.com/document/d/1/edit',
+      'https://drive.google.com/drive/folders/x',
+      'https://www.google.com/maps/place/x',
+      'https://www.perplexity.ai/library',
+      'https://search.brave.com/settings',
+    ])
+      expect(urlBlockedByPolicy(url, policy), url).toBe(true);
+    // And the destination website itself still blocks.
+    expect(urlBlockedByPolicy('https://www.instagram.com/', policy)).toBe(true);
+    expect(
+      blockDetail('https://www.google.com/search?q=github', policy),
+    ).toEqual({ blocked: false });
+    // A higher rule still wins over the search surface: the adult overlay,
+    // an exhausted allowance or a site lock (all travel in extra_blocked),
+    // and a `search:` keyword block on the results page.
+    expect(
+      urlBlockedByPolicy('https://www.google.com/search?q=github', {
+        ...policy,
+        extra_blocked: ['google.com'],
+      }),
+    ).toBe(true);
+    expect(
+      urlBlockedByPolicy('https://www.google.com/search?q=chess', {
+        ...policy,
+        keywords: ['chess'],
+      }),
+    ).toBe(true);
+    // Offline ("no internet") and a blocklist that names the engine keep
+    // blocking it: the allowance is for allowlist policies only.
+    expect(
+      urlBlockedByPolicy('https://www.google.com/search?q=github', {
+        ...policy,
+        mode: 'offline',
+      }),
+    ).toBe(true);
+    expect(
+      urlBlockedByPolicy('https://www.google.com/search?q=github', {
+        ...policy,
+        mode: 'blocklist',
+        domains: ['google.com'],
+      }),
+    ).toBe(true);
+  });
+  it('compiles DNR allow rules for the search surfaces only', () => {
+    const rules = compileRules({
+      mode: 'allowlist',
+      domains: ['github.com'],
+      extra_blocked: ['perplexity.ai'],
+    });
+    const allows = rules.filter(
+      (r) => r.action.type === 'allow' && r.condition.regexFilter,
+    );
+    const matches = (url) =>
+      allows.some((r) => new RegExp(r.condition.regexFilter).test(url));
+    expect(matches('https://www.google.com/search?q=github')).toBe(true);
+    expect(matches('https://search.brave.com/search?q=github')).toBe(true);
+    expect(matches('https://www.perplexity.ai/')).toBe(true);
+    expect(matches('https://mail.google.com/mail/u/0/')).toBe(false);
+    expect(matches('https://www.google.com/maps/place/x')).toBe(false);
+    expect(matches('https://www.instagram.com/')).toBe(false);
+    // Lookalikes never match: the host alternation is anchored on the path.
+    expect(matches('https://google.com.evil.com/')).toBe(false);
+    expect(matches('https://notgoogle.com/search?q=x')).toBe(false);
+    // Every search allow sits at priority 2 (above the catch-all at 1) and
+    // the adult overlay / allowance overlay stays above it at 3.
+    for (const rule of allows) expect(rule.priority).toBe(2);
+    const overlay = rules.find(
+      (r) =>
+        r.action.type === 'block' &&
+        r.priority === 3 &&
+        JSON.stringify(r.condition.requestDomains || []).includes(
+          'perplexity.ai',
+        ),
+    );
+    expect(overlay).toBeTruthy();
+  });
+  it('never blocks the Chrome Web Store in an allowlist session', () => {
+    // The store is how the browser gets connected in the first place. A
+    // session that blocks it tells the user to install an extension on a
+    // page the session blocks, and with no extension the app cannot sweep
+    // tabs - a dead end with no way out. Mirrors Rust focus.rs.
+    const policy = { mode: 'allowlist', domains: ['github.com'] };
+    const store = 'https://chromewebstore.google.com';
+    for (const url of [
+      `${store}/`,
+      `${store}/category/extensions`,
+      `${store}/detail/preelock/pfdhedjbablcphabdakgmdkiijddhepd`,
+      `${store}/detail/preelock/pfdhedjbablcphabdakgmdkiijddhepd/reviews`,
+      `${store}/search?q=vpn`,
+      'https://clients2.google.com/service/update2/crx?response=redirect&x=id%3Dpfdh',
+      'https://clients2.googleusercontent.com/crx/blobs/AQY8/whatever.crx',
+      'https://chromewebstore.googleapis.com/v1/items/pfdh',
+      'https://www.gstatic.com/_/mss/boq-chrome-webstore/_/js/k=x',
+      'https://apis.google.com/js/client.js',
+      'https://lh3.googleusercontent.com/46-n1kcZ4AnpSsguDRdpG6tzqTA7',
+      'https://accounts.google.com/v3/signin/identifier',
+    ]) {
+      expect(urlBlockedByPolicy(url, policy), url).toBe(false);
+      expect(blockDetail(url, policy), url).toEqual({ blocked: false });
+    }
+    for (const host of EXTENSION_STORE_HOSTS) {
+      expect(isExtensionStoreUrl(`https://${host}/`), host).toBe(true);
+    }
+    // The rest of Google stays subject to the session: the carve-out names
+    // exact hosts, never google.com or googleusercontent.com themselves.
+    for (const url of [
+      'https://mail.google.com/mail/u/0/',
+      'https://docs.google.com/document/d/1',
+      'https://drive.google.com/file/d/1/view',
+      'https://www.google.com/maps/place/x',
+      'https://gemini.google.com/app',
+      'https://news.google.com/',
+      'https://doc.googleusercontent.com/x',
+      'https://chromewebstore.google.com.evil.com/',
+      'https://notchromewebstore.google.com/detail/x/y',
+    ]) {
+      expect(urlBlockedByPolicy(url, policy), url).toBe(true);
+    }
+    // What still outranks the carve-out, exactly as with search surfaces:
+    // an exhausted allowance or site lock, and a rule the user wrote.
+    expect(
+      urlBlockedByPolicy(`${store}/category/extensions`, {
+        ...policy,
+        extra_blocked: ['chromewebstore.google.com'],
+      }),
+    ).toBe(true);
+    // Blocklist mode gains nothing: the store opens only because the user
+    // did not list it. Name it themselves and it blocks again.
+    expect(
+      urlBlockedByPolicy(`${store}/category/extensions`, {
+        mode: 'blocklist',
+        domains: [],
+      }),
+    ).toBe(false);
+    expect(
+      urlBlockedByPolicy(`${store}/category/extensions`, {
+        mode: 'blocklist',
+        domains: ['chromewebstore.google.com'],
+      }),
+    ).toBe(true);
+    // Offline means offline: it keeps blocking everything.
+    expect(
+      urlBlockedByPolicy(`${store}/`, { mode: 'offline', domains: [] }),
+    ).toBe(true);
+  });
+  it('compiles DNR allow rules for the Chrome Web Store hosts', () => {
+    const rules = compileRules({
+      mode: 'allowlist',
+      domains: ['github.com'],
+      extra_blocked: ['chromewebstore.google.com'],
+    });
+    const storeAllows = rules.filter(
+      (r) =>
+        r.action.type === 'allow' &&
+        EXTENSION_STORE_HOSTS.some((h) =>
+          (r.condition.requestDomains || []).includes(h),
+        ),
+    );
+    expect(storeAllows.length).toBe(EXTENSION_STORE_HOSTS.length);
+    // Same priority as the search surfaces: above the catch-all block at 1,
+    // below the explicit overlay block at 3, so the user's own rule wins.
+    for (const rule of storeAllows) expect(rule.priority).toBe(2);
+    const overlay = rules.find(
+      (r) =>
+        r.action.type === 'block' &&
+        r.priority === 3 &&
+        JSON.stringify(r.condition.requestDomains || []).includes(
+          'chromewebstore.google.com',
+        ),
+    );
+    expect(overlay).toBeTruthy();
   });
   it('applies exception precedence: exception over block and keyword, never over adult or offline', () => {
     const policy = {

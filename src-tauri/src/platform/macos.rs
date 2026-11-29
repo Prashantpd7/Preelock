@@ -2,6 +2,7 @@ use super::{Application, Sample};
 use std::ffi::{c_char, CStr, CString};
 unsafe extern "C" {
     fn preelock_apps() -> *mut c_char;
+    fn preelock_installed_apps() -> *mut c_char;
     fn preelock_sample() -> *mut c_char;
     fn preelock_hide(pid: i32) -> i32;
     fn preelock_free(p: *mut c_char);
@@ -11,8 +12,8 @@ unsafe extern "C" {
     fn preelock_camera_stop();
     fn preelock_camera_status() -> *mut c_char;
     fn preelock_app_icon(identity: *const c_char) -> *mut c_char;
-    fn preelock_hide_from_dock();
     fn preelock_init_background_daemon();
+    fn preelock_headless_identity_violation() -> i32;
     fn preelock_pump_runloop(seconds: f64);
     fn preelock_activate_app();
     fn preelock_request_gui_activation(source: *const c_char, correlation: *const c_char) -> i32;
@@ -22,7 +23,11 @@ unsafe extern "C" {
     fn preelock_web_permission() -> i32;
     fn preelock_web_request_permission();
     fn preelock_browser_automation(bundle_id: *const c_char, ask_user: i32) -> i32;
-    fn preelock_close_blocked_tab(blocked_host: *const c_char, bundle_id: *const c_char) -> i32;
+    fn preelock_redirect_blocked_tab(
+        blocked_host: *const c_char,
+        bundle_id: *const c_char,
+        redirect_url: *const c_char,
+    ) -> i32;
     fn preelock_redirect_safari_blocked();
     fn preelock_redirect_browser_blocked(app_name: *const c_char, pid: i32);
 }
@@ -38,6 +43,22 @@ fn text(ptr: *mut c_char) -> Result<String, String> {
 }
 pub fn applications() -> Result<Vec<Application>, String> {
     serde_json::from_str(&text(unsafe { preelock_apps() })?).map_err(|e| e.to_string())
+}
+/// All user-facing applications installed on this Mac (plus any running
+/// regular apps), excluding protected system/recovery tools, sorted
+/// alphabetically by display name.
+pub fn installed_applications() -> Result<Vec<Application>, String> {
+    let mut apps: Vec<Application> =
+        serde_json::from_str(&text(unsafe { preelock_installed_apps() })?)
+            .map_err(|e| e.to_string())?;
+    apps.retain(|a| !a.id.is_empty() && !a.name.is_empty() && !crate::focus::protected(&a.id));
+    apps.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+    });
+    Ok(apps)
 }
 pub fn sample() -> Result<Sample, String> {
     serde_json::from_str(&text(unsafe { preelock_sample() })?).map_err(|e| e.to_string())
@@ -77,16 +98,34 @@ pub fn app_icon(identity: &str) -> Option<String> {
     let identity = std::ffi::CString::new(identity).ok()?;
     text(unsafe { preelock_app_icon(identity.as_ptr()) }).ok()
 }
-/// M2: hide a tray-only process (`Preelock --tray`) from the Dock
-/// and Cmd-Tab, so it is a menu-bar icon only. No-op on other
-/// platforms (see `super::hide_from_dock`). Call on the main thread
-/// once the app exists; harmless if called again.
-pub fn hide_from_dock() {
-    unsafe { preelock_hide_from_dock() };
-}
-/// Sets the process type permanently to background-only so it never appears in the macOS Dock.
+/// Marks this process as a headless mode (`--background` / `--attention`).
+///
+/// It performs no AppKit or LaunchServices work on purpose. Earlier versions
+/// called `TransformProcessType` plus `[NSApplication sharedApplication]` to
+/// "hide" the process from the Dock; both register the process with
+/// LaunchServices as an application, which created a second
+/// `com.preelock.desktop` identity beside the GUI's. That second identity is
+/// what produced duplicate, unquittable Dock icons and made every
+/// `open -a`/`open -b`/Dock click fail with `-600 procNotFound` permanently
+/// after the GUI was Force Quit. A process with no `NSApplication` is already
+/// invisible to the Dock, Cmd-Tab and the Force Quit list, and keeps full
+/// access to NSWorkspace, notifications, camera, Accessibility and Apple
+/// Events — verified by `npm run native:probe`.
+///
+/// `headless_identity_violation` is the runtime guard for that rule.
 pub fn init_background_daemon() {
     unsafe { preelock_init_background_daemon() };
+}
+
+/// `Some(true)` when a headless mode has created an application identity and
+/// must not have, `Some(false)` when it is clean, `None` when this process is
+/// not a headless mode (the GUI legitimately owns the identity).
+pub fn headless_identity_violation() -> Option<bool> {
+    match unsafe { preelock_headless_identity_violation() } {
+        -1 => None,
+        0 => Some(false),
+        _ => Some(true),
+    }
 }
 /// Install the notification-centre delegate in the GUI process.
 pub fn install_notification_delegate() {
@@ -172,16 +211,19 @@ pub fn browser_automation_status(bundle_id: &str, ask: bool) -> i32 {
 pub fn redirect_safari_blocked() {
     unsafe { preelock_redirect_safari_blocked() };
 }
-/// Closes the frontmost tab when it is showing `blocked_host` in the
-/// frontmost instance of `app_id`, using Accessibility only (no Apple Events,
-/// no clipboard, no typing). Returns whether a tab was closed. The native side
-/// re-checks the frontmost app, the focused page and the keyboard focus, so a
-/// stale caller can never close a tab the user is reading or typing in.
-pub fn close_blocked_tab(blocked_host: &str, app_id: &str) -> i32 {
-    let (Ok(host), Ok(app)) = (CString::new(blocked_host), CString::new(app_id)) else {
+/// Navigates the frontmost tab in-place to `redirect_url` when it is showing
+/// `blocked_host` in the frontmost instance of `app_id`, using Accessibility
+/// and address-bar entry (no Apple Events, no clipboard, no tab closing).
+/// Returns a diagnostic status code (`1` = redirected).
+pub fn redirect_blocked_tab(blocked_host: &str, app_id: &str, redirect_url: &str) -> i32 {
+    let (Ok(host), Ok(app), Ok(url)) = (
+        CString::new(blocked_host),
+        CString::new(app_id),
+        CString::new(redirect_url),
+    ) else {
         return 0;
     };
-    unsafe { preelock_close_blocked_tab(host.as_ptr(), app.as_ptr()) }
+    unsafe { preelock_redirect_blocked_tab(host.as_ptr(), app.as_ptr(), url.as_ptr()) }
 }
 pub fn redirect_browser_blocked(app_name: &str, pid: u32) {
     if let Ok(c_str) = std::ffi::CString::new(app_name) {

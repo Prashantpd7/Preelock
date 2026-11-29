@@ -15,8 +15,8 @@ commands.allow = ["capabilities"]
 
 [[permission]]
 identifier = "focus-setup"
-description = "Inspect running app choices, camera consent and local browser pairing."
-commands.allow = ["focus_setup"]
+description = "Inspect running and installed app choices, camera consent and local browser pairing."
+commands.allow = ["focus_setup", "installed_applications"]
 
 [[permission]]
 identifier = "camera-consent"

@@ -28,9 +28,12 @@ fn main() {
         preelock_lib::launch::LaunchMode::Background => {
             std::process::exit(preelock_lib::background::run())
         }
-        // M2: persistent menu-bar / system-tray process. Owns the tray
-        // icon while the GUI is down; exits when the GUI returns.
-        preelock_lib::launch::LaunchMode::Tray => std::process::exit(preelock_lib::tray::run()),
+        // M2: the persistent menu-bar / system-tray process was removed. A
+        // second process of this bundle cannot own an NSStatusItem without
+        // also creating a second LaunchServices application identity, which
+        // is what left duplicate, unquittable Dock icons behind. `--tray` is
+        // now an unknown launcher argument and opens the GUI, which owns the
+        // tray icon. See `crate::tray`.
         preelock_lib::launch::LaunchMode::Cli => std::process::exit(preelock_lib::cli::run(&args)),
         preelock_lib::launch::LaunchMode::Gui => preelock_lib::run(),
     }

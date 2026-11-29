@@ -83,8 +83,14 @@ pub fn ensure_running(dir: &Path) -> Result<(), String> {
         cmd.creation_flags(0x08000000);
     }
     cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not start attention agent: {e}"))
+        .map_err(|e| format!("Could not start attention agent: {e}"))?;
+    for _ in 0..20 {
+        if running(dir) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
 }
 
 pub fn signal(dir: &Path, active: bool) -> Result<Signal, String> {
@@ -117,7 +123,7 @@ fn request(dir: &Path, request: Request) -> Result<Signal, String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port(dir)?))
         .map_err(|e| format!("Attention agent unavailable: {e}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|e| e.to_string())?;
     let body = serde_json::to_string(&request).map_err(|e| e.to_string())?;
     writeln!(stream, "{body}").map_err(|e| e.to_string())?;
@@ -201,6 +207,12 @@ pub fn run() -> i32 {
     crate::lifecycle_log::log_process_start("attention");
     // No AppKit/NSApplication call: a headless mode must not register a second
     // application identity for this bundle (see native/macos.m).
+    if crate::platform::headless_identity_violation() == Some(true) {
+        log::error!(
+            "lifecycle event=identity_violation mode=attention — this process registered a \
+             LaunchServices application identity"
+        );
+    }
     let dir = match data_dir() {
         Ok(dir) => dir,
         Err(_) => return 1,
@@ -227,8 +239,15 @@ pub fn run() -> i32 {
         Ok(address) => address.port(),
         Err(_) => return 1,
     };
-    if std::fs::write(dir.join(PORT), port.to_string()).is_err() {
-        return 1;
+    let port_path = dir.join(PORT);
+    let temp_port = dir.join(format!(".{PORT}.tmp"));
+    if std::fs::write(&temp_port, port.to_string()).is_err()
+        || std::fs::rename(&temp_port, &port_path).is_err()
+    {
+        let _ = std::fs::remove_file(&temp_port);
+        if std::fs::write(&port_path, port.to_string()).is_err() {
+            return 1;
+        }
     }
     let mut capture = Capture::default();
     for stream in listener.incoming() {
@@ -238,6 +257,7 @@ pub fn run() -> i32 {
         }
     }
     capture.stop();
+    let _ = std::fs::remove_file(&port_path);
     0
 }
 

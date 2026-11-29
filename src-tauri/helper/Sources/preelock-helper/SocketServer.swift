@@ -229,7 +229,7 @@ public class SocketServer {
             let strict = StateStore.getStrictUntil()
             let strictStr = strict != nil ? "\(strict!)" : "null"
             let domainsJson = (try? String(data: JSONSerialization.data(withJSONObject: domains), encoding: .utf8)) ?? "[]"
-            return "{\"status\":\"ok\",\"running\":true,\"version\":2,\"domains\":\(domainsJson),\"strict_until\":\(strictStr)}"
+            return "{\"status\":\"ok\",\"running\":true,\"version\":3,\"domains\":\(domainsJson),\"strict_until\":\(strictStr)}"
 
         case "refresh":
             let fwDomains = StateStore.firewallDomains()

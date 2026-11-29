@@ -6,6 +6,40 @@ use winreg::{enums::*, RegKey};
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
+/// The Application User Model ID this app claims.
+///
+/// One constant for all three places Windows needs it, because a mismatch
+/// between them is silent and breaks toast clicks: the
+/// `HKCU\Software\Classes\AppUserModelId\<AUMID>` entry that gives the toast
+/// its display name and icon, the AUMID passed to
+/// `CreateToastNotifierWithId`, and — the one that used to be missing — the
+/// *process* AUMID. Tauri's notification plugin sets the same value on the
+/// toast (`notification.app_id(&self.identifier)`), and Tauri's NSIS/MSI
+/// installers tag the Start-Menu shortcut with it, which is what the
+/// notification platform uses to resolve a click back to the app.
+///
+/// MSIX builds get their AUMID from the package identity instead, and dev
+/// builds (`target/debug`) have no shortcut at all, so both are excluded by
+/// `should_advertise_aumid`.
+pub const AUMID: &str = "com.preelock.desktop";
+
+/// Whether this process may claim `AUMID` as its own.
+///
+/// Pure so the rule is testable on every host OS: claiming an AUMID that no
+/// Start-Menu shortcut owns would make the shell group the window under an
+/// identity the notification platform cannot activate — the Windows analogue
+/// of the macOS "Preelock is not open anymore" dead-end.
+pub fn should_advertise_aumid(exe_dir: &str, packaged: bool) -> bool {
+    if packaged {
+        return false;
+    }
+    let dir = exe_dir.replace('\\', "/").to_lowercase();
+    // Mirrors tauri-plugin-notification's own carve-out for `cargo run` /
+    // `tauri dev`, where notifications go through the always-registered
+    // PowerShell AUMID instead.
+    !(dir.ends_with("/target/debug") || dir.ends_with("/target/release"))
+}
+
 /// An MSIX package installs under `WindowsApps` and virtualises HKCU writes,
 /// so a registry Run entry is invisible at sign-in. Installed packages use the
 /// manifest `startupTask` extension through the Windows API instead.
@@ -283,13 +317,52 @@ pub fn ensure_aumid_registered() {
         return;
     }
     if let Ok((key, _)) = RegKey::predef(HKEY_CURRENT_USER)
-        .create_subkey(r"Software\Classes\AppUserModelId\com.preelock.desktop")
+        .create_subkey(format!(r"Software\Classes\AppUserModelId\{AUMID}"))
     {
         let _ = key.set_value("DisplayName", &"Preelock");
         let _ = key.set_value("ShowInSettings", &1u32);
         if let Ok(exe) = std::env::current_exe() {
             let _ = key.set_value("IconUri", &exe.to_string_lossy().to_string());
         }
+    }
+}
+
+/// Bind `AUMID` to this process.
+///
+/// Microsoft requires an application to set its AppUserModelID during the
+/// initial startup routine, before it presents any UI. Without it:
+///
+///   * the window groups under the raw executable instead of "Preelock" on the
+///     taskbar, so a reopened app can look like a second, unrelated button;
+///   * the `AppUserModelId` registry entry above and the installer's
+///     Start-Menu shortcut describe an identity no running process claims,
+///     which is why a toast click can appear to do nothing on an unpackaged
+///     (NSIS or raw `.exe`) install.
+///
+/// Called from the GUI before the Tauri builder exists. Best-effort: a failure
+/// is logged and startup continues, because notifications still render (the
+/// registry entry covers that) and losing taskbar grouping must never stop the
+/// app from opening.
+pub fn advertise_app_user_model_id() {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|parent| parent.display().to_string()))
+        .unwrap_or_default();
+    if !should_advertise_aumid(&exe_dir, is_packaged()) {
+        return;
+    }
+    ensure_aumid_registered();
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(AUMID)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    match unsafe { SetCurrentProcessExplicitAppUserModelID(PCWSTR(wide.as_ptr())) } {
+        Ok(()) => log::info!("Advertised Windows AppUserModelID {AUMID} for this process."),
+        Err(error) => log::warn!("Could not set the Windows AppUserModelID: {error}"),
     }
 }
 pub fn request_authorization() {
@@ -332,7 +405,7 @@ fn notify_headless_toast(title: &str, body: &str) -> Result<(), String> {
     let notifier = if is_packaged() {
         ToastNotificationManager::CreateToastNotifier()
     } else {
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("com.preelock.desktop"))
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
     }
     .map_err(|e| e.message())?;
     notifier.Show(&toast).map_err(|e| e.message())
@@ -359,6 +432,29 @@ pub fn notify(title: &str, body: &str) {
     if let Err(error) = notify_headless_toast(title, body) {
         log::warn!("Windows headless toast notification failed: {error}");
     }
+}
+
+/// Post a notification and report the outcome.
+///
+/// WinRT `Show()` is synchronous, so a short-lived CLI process cannot lose the
+/// toast the way macOS can; the only real difference from `notify` is that the
+/// error reaches the caller instead of only the log. An AUMID that the
+/// notification platform cannot resolve shows up here, which is exactly the
+/// failure that makes a toast click do nothing.
+pub fn notify_checked(_kind: &str, title: &str, body: &str) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    if let Some(app) = APP.get() {
+        return app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+            .map_err(|error| error.to_string());
+    }
+    notify_headless_toast(title, body)
 }
 pub fn sound(volume: u32) {
     if cfg!(test) || volume == 0 {
@@ -416,4 +512,54 @@ pub fn file(save: bool, name: &str) -> Result<String, String> {
     Ok(path
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_advertise_aumid;
+
+    /// An installed, unpackaged build is the one case that must claim the
+    /// AUMID: it has a Start-Menu shortcut the installer tagged with it, which
+    /// is how the notification platform resolves a toast click back to the app.
+    #[test]
+    fn installed_unpackaged_builds_advertise_the_aumid() {
+        assert!(should_advertise_aumid(r"C:\Program Files\Preelock", false));
+        assert!(should_advertise_aumid("/opt/preelock", false));
+    }
+
+    /// MSIX owns its AUMID through the package identity. Overriding it would
+    /// split the toast, the taskbar button and the package apart.
+    #[test]
+    fn packaged_builds_keep_their_package_identity() {
+        assert!(!should_advertise_aumid(
+            r"C:\Program Files\WindowsApps\com.preelock_0.5.20_x64__p028m5nv22zw2",
+            true
+        ));
+    }
+
+    /// `cargo run` and `tauri dev` have no shortcut carrying the AUMID, and
+    /// the plugin deliberately routes dev notifications through the
+    /// always-registered PowerShell AUMID. Claiming an unbacked AUMID there
+    /// would change notification behaviour during development.
+    #[test]
+    fn dev_builds_do_not_advertise_an_unbacked_aumid() {
+        assert!(!should_advertise_aumid(
+            r"C:\Users\dev\My_Workspace\Preelock\src-tauri\target\debug",
+            false
+        ));
+        assert!(!should_advertise_aumid(
+            r"C:\Users\dev\My_Workspace\Preelock\src-tauri\target\release",
+            false
+        ));
+        // Case and separator insensitive: Windows paths arrive both ways.
+        assert!(!should_advertise_aumid(
+            "/home/dev/Preelock/src-tauri/Target/Debug",
+            false
+        ));
+        // A directory that merely contains "target" is not a dev build.
+        assert!(should_advertise_aumid(
+            r"C:\Users\dev\target\Preelock",
+            false
+        ));
+    }
 }

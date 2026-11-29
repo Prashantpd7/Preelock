@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Modal } from './SettingsControls';
 import { SessionReview } from './SessionReview';
+import { TimePicker } from './DateTimePicker';
 import {
   DAY_LABELS,
   scheduleTotalTime,
@@ -40,6 +41,7 @@ export function ScheduleConfirmDialog({
   cameraPermission,
   platform,
   safariWarning,
+  onConnectBrowser,
   onCreate,
   onCancel,
 }: {
@@ -55,6 +57,7 @@ export function ScheduleConfirmDialog({
   cameraPermission?: string;
   platform?: string;
   safariWarning?: boolean;
+  onConnectBrowser?: () => void;
   onCreate: (fields: ScheduleCreateFields) => void;
   onCancel: () => void;
 }) {
@@ -138,24 +141,18 @@ export function ScheduleConfirmDialog({
           </div>
         </fieldset>
         <div className="simple-grid time-grid">
-          <label>
-            Start time
-            <input
-              type="time"
-              required
-              value={start}
-              onChange={(e) => setStart(e.target.value)}
-            />
-          </label>
-          <label>
-            End time
-            <input
-              type="time"
-              required
-              value={end}
-              onChange={(e) => setEnd(e.target.value)}
-            />
-          </label>
+          <TimePicker
+            label="Start time"
+            value={start}
+            disabled={busy}
+            onChange={setStart}
+          />
+          <TimePicker
+            label="End time"
+            value={end}
+            disabled={busy}
+            onChange={setEnd}
+          />
           <label>
             Total time
             <input
@@ -183,6 +180,7 @@ export function ScheduleConfirmDialog({
             cameraPermission={cameraPermission}
             platform={platform}
             safariWarning={safariWarning}
+            onConnectBrowser={onConnectBrowser}
           />
         )}
         {problem && (

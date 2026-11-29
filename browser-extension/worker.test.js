@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { compileRules } from './rules.js';
 let session, local, rules, dynamicRules, message, storageListeners;
 const policy = () => ({
   id: 'test-session',
@@ -207,7 +208,26 @@ it('recovers rules after a failed sync once the bridge answers again', async () 
   expect(session.error).toBe('');
 });
 it('runs requested browser checks and acknowledges the result without leaving rules', async () => {
-  const matches = [1, null, 4, 5, 2, 4, 6, 2];
+  // The rule ids the fake matcher returns per check, in self-test order.
+  // The catch-all block id moves with everything compiled before it (the
+  // loopback allows, one allow per listed domain, the search-surface
+  // allows, the Chrome Web Store allows), so it is read from the compiled
+  // policy instead of pinned: adding an allow rule must not rewrite this
+  // test.
+  const catchAll = (domains) =>
+    compileRules({ mode: 'allowlist', domains }).find(
+      (rule) => rule.priority === 1 && rule.action.type === 'block',
+    ).id;
+  const matches = [
+    1,
+    null,
+    4,
+    catchAll(['allowed.invalid']),
+    2,
+    4,
+    catchAll(['github.com', 'whatsapp.com']),
+    2,
+  ];
   chrome.declarativeNetRequest.testMatchOutcome = vi.fn(async () => ({
     matchedRules: [matches.shift()]
       .filter(Boolean)
@@ -323,7 +343,7 @@ it('reports the extension version on every sync', async () => {
   for (const [, init] of request.mock.calls) {
     const body = JSON.parse(init.body);
     // Kept in sync with EXTENSION_VERSION in worker.js and browser.rs.
-    expect(body.v).toBe(14);
+    expect(body.v).toBe(15);
   }
 });
 

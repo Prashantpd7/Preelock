@@ -239,7 +239,7 @@ pub fn observe(s: &mut Session, signal: &Signals, delta: u64, now: i64) {
         s.attention.candidate_ms = delta;
     }
     let threshold = if candidate == State::Focused {
-        1000
+        800
     } else {
         u64::from(s.focus.attention.grace_seconds) * 1000
     };
@@ -659,5 +659,19 @@ mod tests {
         assert_eq!(s.focused_ms, 500);
         assert_eq!(s.remaining_ms, 0);
         assert_eq!(s.status, Status::Completed);
+    }
+    #[test]
+    fn slight_subsecond_tick_jitter_still_settles_into_focused() {
+        let mut s = configured();
+        let signal = Signals {
+            activity_available: true,
+            approved_app: true,
+            ..Default::default()
+        };
+        observe(&mut s, &signal, 950, 1000);
+        assert_eq!(s.attention.state, State::Focused);
+        assert_eq!(s.focused_ms, 950);
+        assert_eq!(s.remaining_ms, 59_050);
+        assert_eq!(s.deadline_ms, Some(1000 + 59_050));
     }
 }

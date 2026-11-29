@@ -3,9 +3,12 @@ import Darwin
 
 /// Address ranges of CDNs and hosting platforms that serve many unrelated
 /// sites from the same IPs (Cloudflare, Fastly, Vercel, CloudFront, AWS Global
-/// Accelerator). A blocked site hosted there must not be IP-blocked: the same
-/// addresses also serve thousands of other sites, which would stop loading for
-/// the whole, uncancellable session. /etc/hosts still blocks the site by name.
+/// Accelerator, Google shared frontend). A blocked site hosted there must not be
+/// IP-blocked: the same addresses also serve unrelated sites and critical paths
+/// like the Chrome Web Store and Google Search (for example, m.youtube.com
+/// shares exact IPs with clients2.google.com and chromewebstore.google.com),
+/// which would stop loading for the whole session. /etc/hosts still blocks the
+/// site by name.
 public enum SharedHosting {
 
     private struct Prefix {
