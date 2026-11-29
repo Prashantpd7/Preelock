@@ -16,6 +16,9 @@
     "dismiss-blocked-app",
     "manage-statistics",
     "dns-blocking",
-    "privileged-helper"
+    "privileged-helper",
+    "updater-controls",
+    "updater:default",
+    "process:default"
   ]
 }

@@ -73,6 +73,9 @@ jobs:
       - run: npm run rust:test
       - run: npm run native:probe
       - name: Build ad-hoc signed app and DMG (not notarized)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npm run desktop:build -- --target ${{ matrix.target }} --bundles app,dmg
       - name: Validate final DMG and install/start outside checkout
         env:
@@ -97,7 +100,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.target }}
-          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
   windows:
     needs: validate
@@ -135,7 +141,10 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --bin preelock
       - if: runner.os != 'Windows'
         run: npm run rust:test
-      - run: npm run desktop:build -- --bundles nsis
+      - env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npm run desktop:build -- --bundles nsis
       - name: Package Store MSIX using the same compiled executable
         run: ./scripts/package-msix.ps1
       - name: Record Windows certification tooling availability
@@ -156,6 +165,7 @@ jobs:
           name: release-windows-x64
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.exe.sig
             src-tauri/target/msix/*.msix
             src-tauri/target/msix/msix-build-info.json
           if-no-files-found: error
@@ -193,7 +203,12 @@ jobs:
           cd installers
           arm_dmg="$(find arm64 -type f -name '*.dmg' -print -quit)"
           intel_dmg="$(find intel -type f -name '*.dmg' -print -quit)"
+          arm_tar="$(find arm64 -type f -name '*.app.tar.gz' -print -quit || true)"
+          arm_sig="$(find arm64 -type f -name '*.app.tar.gz.sig' -print -quit || true)"
+          intel_tar="$(find intel -type f -name '*.app.tar.gz' -print -quit || true)"
+          intel_sig="$(find intel -type f -name '*.app.tar.gz.sig' -print -quit || true)"
           windows_exe="$(find windows -type f -path '*/nsis/*.exe' -print -quit)"
+          windows_sig="$(find windows -type f -path '*/nsis/*.exe.sig' -print -quit || true)"
           windows_msix="$(find windows -type f -name '*.msix' -print -quit)"
           windows_info="$(find windows -type f -name 'msix-build-info.json' -print -quit)"
           extension_zip="$(find extension -type f -name 'preelock-focus-extension-v*-chrome-web-store.zip' -print -quit)"
@@ -209,6 +224,57 @@ jobs:
           test -f "Preelock-Windows-Setup.exe"
           test -f "Preelock-Windows-MSIX.msix"
           test -f "preelock-focus-extension-v${VERSION}-chrome-web-store.zip"
+          assets=(
+            "Preelock-macOS-Apple-Silicon.dmg"
+            "Preelock-macOS-Intel.dmg"
+            "Preelock-Windows-Setup.exe"
+            "Preelock-Windows-MSIX.msix"
+            "preelock-focus-extension-v${VERSION}-chrome-web-store.zip"
+            SHA256SUMS.txt
+            msix-build-info.json
+          )
+          if [ -n "$arm_tar" ] && [ -n "$arm_sig" ] && [ -n "$intel_tar" ] && [ -n "$intel_sig" ] && [ -n "$windows_sig" ]; then
+            cp "$arm_tar" "Preelock-macOS-Apple-Silicon.app.tar.gz"
+            cp "$arm_sig" "Preelock-macOS-Apple-Silicon.app.tar.gz.sig"
+            cp "$intel_tar" "Preelock-macOS-Intel.app.tar.gz"
+            cp "$intel_sig" "Preelock-macOS-Intel.app.tar.gz.sig"
+            cp "$windows_sig" "Preelock-Windows-Setup.exe.sig"
+            node -e '
+              const fs = require("node:fs");
+              const version = process.env.VERSION;
+              const repo = process.env.GITHUB_REPOSITORY;
+              const notes = fs.readFileSync("../docs/RELEASE_NOTES.md", "utf8").trim();
+              const base = `https://github.com/${repo}/releases/download/v${version}`;
+              const manifest = {
+                version,
+                notes,
+                pub_date: new Date().toISOString(),
+                platforms: {
+                  "darwin-aarch64": {
+                    signature: fs.readFileSync("Preelock-macOS-Apple-Silicon.app.tar.gz.sig", "utf8").trim(),
+                    url: `${base}/Preelock-macOS-Apple-Silicon.app.tar.gz`,
+                  },
+                  "darwin-x86_64": {
+                    signature: fs.readFileSync("Preelock-macOS-Intel.app.tar.gz.sig", "utf8").trim(),
+                    url: `${base}/Preelock-macOS-Intel.app.tar.gz`,
+                  },
+                  "windows-x86_64": {
+                    signature: fs.readFileSync("Preelock-Windows-Setup.exe.sig", "utf8").trim(),
+                    url: `${base}/Preelock-Windows-Setup.exe`,
+                  },
+                },
+              };
+              fs.writeFileSync("updates.json", JSON.stringify(manifest, null, 2) + "\n");
+            '
+            assets+=(
+              "Preelock-macOS-Apple-Silicon.app.tar.gz"
+              "Preelock-macOS-Apple-Silicon.app.tar.gz.sig"
+              "Preelock-macOS-Intel.app.tar.gz"
+              "Preelock-macOS-Intel.app.tar.gz.sig"
+              "Preelock-Windows-Setup.exe.sig"
+              "updates.json"
+            )
+          fi
           sha256sum *.dmg *.exe *.msix *.zip > SHA256SUMS.txt
           cp ../docs/RELEASE_NOTES.md RELEASE_NOTES.md
           {
@@ -219,15 +285,6 @@ jobs:
             printf '```\n\nSource commit: %s\nActions run: https://github.com/%s/actions/runs/%s\n' \
               "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
           } >> RELEASE_NOTES.md
-          assets=(
-            "Preelock-macOS-Apple-Silicon.dmg"
-            "Preelock-macOS-Intel.dmg"
-            "Preelock-Windows-Setup.exe"
-            "Preelock-Windows-MSIX.msix"
-            "preelock-focus-extension-v${VERSION}-chrome-web-store.zip"
-            SHA256SUMS.txt
-            msix-build-info.json
-          )
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             gh release upload "v$VERSION" --clobber "${assets[@]}"
             gh release edit "v$VERSION" --title "Preelock $VERSION — Free public beta" \
@@ -242,3 +299,15 @@ jobs:
           cp SHA256SUMS.txt downloaded/
           (cd downloaded && sha256sum --check SHA256SUMS.txt)
           gh release edit "v$VERSION" --draft=false --prerelease
+          if [ -f updates.json ]; then
+            pages_dir="$(mktemp -d)"
+            git init -b gh-pages "$pages_dir"
+            cp updates.json "$pages_dir/updates.json"
+            touch "$pages_dir/.nojekyll"
+            git -C "$pages_dir" config user.name "github-actions[bot]"
+            git -C "$pages_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$pages_dir" add updates.json .nojekyll
+            git -C "$pages_dir" commit -m "Update updates.json for v${VERSION}"
+            git -C "$pages_dir" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+            rm -rf "$pages_dir"
+          fi

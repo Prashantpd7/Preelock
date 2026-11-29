@@ -28,6 +28,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "category": "Productivity",
     "shortDescription": "Make room for deep work.",
     "icon": [
@@ -72,5 +73,17 @@
     },
     "publisher": "Prashantpd7",
     "homepage": "https://github.com/Prashantpd7/Preelock"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEZERTVBNkM2RTk0NjhFQ0MKUldUTWprYnB4cWJsL1dKRVBCaTM4RkNuaGpORHRHTkU1SDQrdnFndG5BS1pBeE5SVGFxSnd5NmoK",
+      "endpoints": [
+        "https://prashantpd7.github.io/Preelock/updates.json",
+        "https://raw.githubusercontent.com/Prashantpd7/Preelock/gh-pages/updates.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

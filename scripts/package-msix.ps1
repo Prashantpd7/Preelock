@@ -116,10 +116,17 @@ if ($IdentityName -notmatch '^[A-Za-z0-9.\-]+$') {
 # --- Build output --------------------------------------------------------
 if ($Build) {
     Push-Location $repo
+    $prevDistChannel = $env:PREELOCK_DIST_CHANNEL
     try {
+        $env:PREELOCK_DIST_CHANNEL = "msix"
         npm run desktop:build -- --no-bundle
         if ($LASTEXITCODE -ne 0) { throw "Tauri build failed ($LASTEXITCODE)" }
     } finally {
+        if ($null -eq $prevDistChannel) {
+            Remove-Item Env:PREELOCK_DIST_CHANNEL -ErrorAction SilentlyContinue
+        } else {
+            $env:PREELOCK_DIST_CHANNEL = $prevDistChannel
+        }
         Pop-Location
     }
 }

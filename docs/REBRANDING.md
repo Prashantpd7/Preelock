@@ -10,7 +10,7 @@ Repository: https://github.com/Prashantpd7/Preelock (renamed in place).
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `Prashantpd7.Preelock`                                                        | Microsoft Store package identity                                                      |
 | `CN=2A3BE073-2A0A-47AA-958D-9543D60D234A`                                     | Existing Store publisher                                                              |
-| Store ID `9NCZGZM843N5`, publisher display name `Prashantpd7`                 | Existing listing and publisher                                                        |
+| Store ID `9MSZQ1BG05P6`, publisher display name `Prashantpd7`                 | Existing listing and publisher                                                        |
 | MSIX Application Id and startup TaskId `Preelock` (legacy `VYSTRIQ` migrated) | Standardized on Preelock with automatic legacy migration and cleanup                  |
 | `com.vystriq.desktop` and `vystriq.sqlite`                                    | Reuse existing SQLite data and OS permissions without moving files                    |
 | `vystriq-backup`, version 1                                                   | Existing backups continue to import                                                   |

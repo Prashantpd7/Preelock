@@ -15,10 +15,14 @@ import {
   Settings,
   X,
   Power,
+  ArrowUpCircle,
 } from 'lucide-react';
 import { useAppStore } from '../state/store';
 import { desktop } from '../services/api';
 import { useApplication } from '../hooks/useApplication';
+import { useUpdater } from '../hooks/useUpdater';
+import { liveSession } from '../services/activeSession';
+import { UpdatePrompt } from '../components/UpdatePrompt';
 import { Dashboard } from '../pages/Dashboard';
 import { Sessions } from '../pages/Sessions';
 import { Tasks } from '../pages/Tasks';
@@ -52,6 +56,9 @@ export function AppLayout() {
   const [restartingEngine, setRestartingEngine] = useState(false);
   const loading = useAppStore((s) => s.loading);
   const isPaused = useAppStore((s) => Boolean(s.data?.preferences?.paused));
+  const sessions = useAppStore((s) => s.data.sessions);
+  const hasActiveSession = !isPaused && Boolean(liveSession(sessions));
+  const updater = useUpdater();
 
   const handleRestartEngine = async () => {
     setRestartingEngine(true);
@@ -90,6 +97,16 @@ export function AppLayout() {
           </nav>
         </div>
         <div className="sidebar-footer">
+          {updater.showSidebarButton && updater.pendingUpdate && (
+            <button
+              type="button"
+              className="sidebar-update-button"
+              onClick={updater.openFromButton}
+            >
+              <ArrowUpCircle size={16} aria-hidden="true" />
+              <span>Update Preelock v{updater.version}</span>
+            </button>
+          )}
           <button
             type="button"
             className={`power-button ${isPaused ? 'is-off' : 'is-on'}`}
@@ -177,6 +194,18 @@ export function AppLayout() {
           )}
         </main>
       </div>
+      <UpdatePrompt
+        update={updater.pendingUpdate}
+        open={updater.popupOpen}
+        hasActiveSession={hasActiveSession}
+        confirmActiveSession={updater.confirmActiveSession}
+        installing={updater.installing}
+        progress={updater.progress}
+        installError={updater.installError}
+        onDismiss={updater.dismissPopup}
+        onCancelConfirm={updater.cancelActiveConfirm}
+        onAction={(active) => void updater.triggerUpdate(active)}
+      />
     </div>
   );
 }

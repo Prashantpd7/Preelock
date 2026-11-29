@@ -34,6 +34,11 @@ socket2 = "0.6"
 # macOS logout/shutdown, SIGINT). Already in Cargo.lock (0.2.191) via
 # transitive dependencies; this only adds it to Preelock's own list.
 libc = "0.2"
+semver = "1"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

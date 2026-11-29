@@ -38,7 +38,7 @@ local and CI builds cannot drift. Explicit script parameters still override it.
 | Publisher              | `CN=2A3BE073-2A0A-47AA-958D-9543D60D234A` | `Identity/@Publisher`                       |
 | Publisher display name | `Prashantpd7`                             | `Properties/PublisherDisplayName`           |
 | Package Family Name    | `Prashantpd7.Preelock_jkzj39eszd2zgp`     | Informational; printed by `Get-AppxPackage` |
-| Store ID               | `9NCZGZM843N5`                            | Store listing link                          |
+| Store ID               | `9MSZQ1BG05P6`                            | Store listing link                          |
 
 The Identity Name and Publisher must match Partner Center **character for
 character**, including case and punctuation. The packager writes both into the

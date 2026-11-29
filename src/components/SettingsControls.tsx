@@ -78,11 +78,13 @@ export function Modal({
   children,
   onClose,
   hideClose = false,
+  className,
 }: {
   title: string;
   children: ReactNode;
   onClose?: () => void;
   hideClose?: boolean;
+  className?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -103,7 +105,7 @@ export function Modal({
   return (
     <dialog
       ref={ref}
-      className="settings-dialog"
+      className={className ? `settings-dialog ${className}` : 'settings-dialog'}
       aria-label={title}
       onCancel={(e) => {
         if (hideClose) {

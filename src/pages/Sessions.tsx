@@ -53,11 +53,14 @@ import {
 } from '../types';
 const CAMERA_GUIDE =
   'Choose Allow in the macOS prompt, then click Check camera.';
+const MAX_FOCUS_MINUTES = 240;
 export function Sessions() {
   const { data, execute, busy } = useAppStore();
   const [step, setStep] = useState(0),
     [title, setTitle] = useState(''),
     [minutes, setMinutes] = useState(data.preferences.default_minutes);
+  const [minutesOverMax, setMinutesOverMax] = useState(false);
+  const [minutesWarnKey, setMinutesWarnKey] = useState(0);
   const [focus, setFocus] = useState<FocusConfig>(
     structuredClone(defaultFocus),
   );
@@ -123,7 +126,11 @@ export function Sessions() {
   function startWizard(mode: 'start' | 'schedule' | 'oneshot') {
     closeAllowanceForm();
     setProblem('');
-    setMinutes(data.preferences.default_minutes);
+    const initialMinutes = data.preferences.default_minutes;
+    const overMax = initialMinutes > MAX_FOCUS_MINUTES;
+    setMinutes(initialMinutes);
+    setMinutesOverMax(overMax);
+    setMinutesWarnKey(overMax ? 1 : 0);
     setWebsiteEnabled(false);
     setWebsiteSubMode(null);
     setBlockSites('');
@@ -141,6 +148,8 @@ export function Sessions() {
   }
   function resetWizard() {
     setTitle('');
+    setMinutesOverMax(false);
+    setMinutesWarnKey(0);
     setStep(0);
     setMaxStep(0);
     setCreating(false);
@@ -275,6 +284,11 @@ export function Sessions() {
     const timer = setTimeout(() => setSafariYtWarn(''), 5500);
     return () => clearTimeout(timer);
   }, [safariYtWarn]);
+  useEffect(() => {
+    if (!minutesWarnKey) return;
+    const timer = setTimeout(() => setMinutesWarnKey(0), 5000);
+    return () => clearTimeout(timer);
+  }, [minutesWarnKey]);
   const [maxStep, setMaxStep] = useState(0);
   const [creating, setCreating] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -299,6 +313,9 @@ export function Sessions() {
     if (f.attention) f.attention.grace_seconds = 10;
     setTitle(preset.name);
     setMinutes(preset.minutes);
+    const overMax = preset.minutes > MAX_FOCUS_MINUTES;
+    setMinutesOverMax(overMax);
+    setMinutesWarnKey((k) => (overMax ? k + 1 : 0));
     setFocus(f);
     setWorkApps(f.mode === 'strict' ? f.apps : (f.attention?.work_apps ?? []));
     const savedDomains = f.domains ?? [];
@@ -612,6 +629,11 @@ export function Sessions() {
               e.preventDefault();
               setProblem('');
               if (step === 0) {
+                if (minutes > MAX_FOCUS_MINUTES) {
+                  setMinutesOverMax(true);
+                  setMinutesWarnKey((k) => k + 1);
+                  return;
+                }
                 setStep(1);
                 setMaxStep(1);
                 return;
@@ -684,6 +706,12 @@ export function Sessions() {
                 setMaxStep(2);
                 return;
               }
+              if (minutes > MAX_FOCUS_MINUTES) {
+                setStep(0);
+                setMinutesOverMax(true);
+                setMinutesWarnKey((k) => k + 1);
+                return;
+              }
               // The final popup depends on how the wizard was opened:
               // start the session now, or set the timing for a
               // schedule / one-shot built from this setup.
@@ -707,6 +735,11 @@ export function Sessions() {
                   className={step === i ? 'current' : ''}
                   disabled={i > maxStep}
                   onClick={() => {
+                    if (step === 0 && i > 0 && minutes > MAX_FOCUS_MINUTES) {
+                      setMinutesOverMax(true);
+                      setMinutesWarnKey((k) => k + 1);
+                      return;
+                    }
                     setProblem('');
                     if (
                       step === 1 &&
@@ -738,15 +771,36 @@ export function Sessions() {
                       placeholder="e.g. Finish my coding assignment"
                     />
                   </label>
-                  <label>
+                  <label className="focus-time-field">
+                    {minutesWarnKey > 0 && (
+                      <span className="focus-time-warn" role="alert">
+                        Can&rsquo;t be more than 4 hours (240 min)
+                      </span>
+                    )}
                     Focus time (minutes)
                     <NumberInput
                       required
                       min={1}
-                      max={480}
                       value={minutes}
+                      aria-invalid={minutesOverMax || undefined}
+                      className={
+                        minutesOverMax ? 'focus-time-input-error' : undefined
+                      }
                       onValueChange={(value) => {
-                        if (value !== '') setMinutes(Number(value));
+                        if (value === '') {
+                          setMinutesOverMax(false);
+                          setMinutesWarnKey(0);
+                          return;
+                        }
+                        const next = Number(value);
+                        setMinutes(next);
+                        if (next > MAX_FOCUS_MINUTES) {
+                          setMinutesOverMax(true);
+                          setMinutesWarnKey((k) => k + 1);
+                        } else {
+                          setMinutesOverMax(false);
+                          setMinutesWarnKey(0);
+                        }
                       }}
                     />
                   </label>

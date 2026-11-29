@@ -2,10 +2,29 @@ import { spawnSync } from 'node:child_process';
 import process from 'node:process';
 
 const args = process.argv.slice(2);
+const hasConfigOverride = args.some(
+  (arg) => arg === '--config' || arg === '-c' || arg.startsWith('--config='),
+);
+const finalArgs =
+  !process.env.TAURI_SIGNING_PRIVATE_KEY && !hasConfigOverride
+    ? [
+        '--config',
+        JSON.stringify({ bundle: { createUpdaterArtifacts: false } }),
+        ...args,
+      ]
+    : args;
 const command = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-const res = spawnSync(command, ['tauri', 'build', ...args], {
+const env = { ...process.env };
+if (
+  env.TAURI_SIGNING_PRIVATE_KEY &&
+  env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD === undefined
+) {
+  env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = '';
+}
+const res = spawnSync(command, ['tauri', 'build', ...finalArgs], {
   stdio: 'inherit',
   shell: process.platform === 'win32',
+  env,
 });
 
 if (res.error) {

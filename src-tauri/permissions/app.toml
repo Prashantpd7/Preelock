@@ -69,3 +69,13 @@ commands.allow = [
   "flush_system_blocks",
   "restart_background_engine"
 ]
+
+[[permission]]
+identifier = "updater-controls"
+description = "Check for app updates, show update notices, open Store listing, or install verified direct updates."
+commands.allow = [
+  "check_for_update",
+  "install_and_relaunch_update",
+  "notify_update_available",
+  "open_store_update"
+]

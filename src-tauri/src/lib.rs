@@ -39,6 +39,7 @@ mod setup;
 mod stats;
 mod tamper;
 pub mod tray;
+pub mod updater;
 pub mod websites;
 pub mod windows_firewall;
 pub mod windows_hosts;
@@ -51,6 +52,8 @@ use std::sync::{
 
 #[derive(Default)]
 struct ExitApproved(AtomicBool);
+
+pub(crate) struct ManagedGuiLock(pub Mutex<Option<GuiLock>>);
 
 pub struct GuiLock {
     file: std::fs::File,
@@ -861,13 +864,15 @@ pub fn run() {
     crate::platform::settings_windows::advertise_app_user_model_id();
     let setup_dir = dir.clone();
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
     #[cfg(target_os = "windows")]
     let builder = builder.plugin(tauri_plugin_notification::init());
     let result = builder
         .setup(move |app| {
             let dir = setup_dir;
-            app.manage(gui_lock);
+            app.manage(ManagedGuiLock(Mutex::new(Some(gui_lock))));
             // Before anything else: a crash or force-quit must never leave
             // the previous run's blocks active. Runs even when the engine
             // is dead, and keeps them only for a live engine-owned session.
@@ -956,6 +961,8 @@ pub fn run() {
             app.manage(Mutex::new(settings::Runtime::default()));
             app.manage(ExitApproved::default());
             app.manage(StartHidden::default());
+            app.manage(updater::PendingUpdateState::default());
+            app.manage(updater::UpdateNotifyGuard::default());
             desktop_settings::install_quit_guard(app.handle()).map_err(std::io::Error::other)?;
             sync_login_for_sessions(app.handle());
             // The GUI is the one and only process that may own this bundle's
@@ -1211,7 +1218,11 @@ pub fn run() {
             uninstall_privileged_helper,
             get_system_blocking_status,
             flush_system_blocks,
-            restart_background_engine
+            restart_background_engine,
+            updater::check_for_update,
+            updater::install_and_relaunch_update,
+            updater::notify_update_available,
+            updater::open_store_update
         ])
         .build(context());
     match result {

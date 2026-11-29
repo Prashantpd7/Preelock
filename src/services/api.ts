@@ -156,4 +156,34 @@ export const api = {
     desktop ? invoke<void>('flush_system_blocks') : Promise.resolve(),
   restartBackgroundEngine: () =>
     desktop ? invoke<void>('restart_background_engine') : Promise.resolve(),
+  checkForUpdate: () =>
+    desktop
+      ? invoke<UpdateCheckResult>('check_for_update')
+      : Promise.resolve<UpdateCheckResult>({
+          available: false,
+          version: '',
+          notes: '',
+          pub_date: '',
+          channel: 'direct',
+          store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+        }),
+  notifyUpdateAvailable: (version: string) =>
+    desktop
+      ? invoke<void>('notify_update_available', { version })
+      : Promise.resolve(),
+  openStoreUpdate: () =>
+    desktop ? invoke<void>('open_store_update') : Promise.resolve(),
+  installAndRelaunchUpdate: () =>
+    desktop ? invoke<void>('install_and_relaunch_update') : Promise.resolve(),
 };
+
+export type UpdateInstallChannel = 'direct' | 'microsoft_store';
+
+export interface UpdateCheckResult {
+  available: boolean;
+  version: string;
+  notes: string;
+  pub_date: string;
+  channel: UpdateInstallChannel;
+  store_url: string;
+}
