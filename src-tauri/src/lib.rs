@@ -55,6 +55,14 @@ struct ExitApproved(AtomicBool);
 
 pub(crate) struct ManagedGuiLock(pub Mutex<Option<GuiLock>>);
 
+impl ManagedGuiLock {
+    pub(crate) fn release(&self) {
+        if let Ok(mut guard) = self.0.lock() {
+            drop(guard.take());
+        }
+    }
+}
+
 pub struct GuiLock {
     file: std::fs::File,
     path: std::path::PathBuf,

@@ -301,13 +301,14 @@ jobs:
           gh release edit "v$VERSION" --draft=false --prerelease
           if [ -f updates.json ]; then
             pages_dir="$(mktemp -d)"
-            git init -b gh-pages "$pages_dir"
+            git clone --depth 1 --branch main "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$pages_dir"
             cp updates.json "$pages_dir/updates.json"
-            touch "$pages_dir/.nojekyll"
             git -C "$pages_dir" config user.name "github-actions[bot]"
             git -C "$pages_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git -C "$pages_dir" add updates.json .nojekyll
-            git -C "$pages_dir" commit -m "Update updates.json for v${VERSION}"
-            git -C "$pages_dir" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+            git -C "$pages_dir" add updates.json
+            if ! git -C "$pages_dir" diff --cached --quiet; then
+              git -C "$pages_dir" commit -m "chore(release): publish updates.json for v${VERSION} [skip ci]"
+              git -C "$pages_dir" push origin main
+            fi
             rm -rf "$pages_dir"
           fi

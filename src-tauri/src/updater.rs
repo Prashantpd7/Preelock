@@ -258,6 +258,9 @@ fn prepare_for_update_restart(app: &tauri::AppHandle) {
     if let Some(approved) = app.try_state::<ExitApproved>() {
         approved.0.store(true, Ordering::Release);
     }
+    if let Some(lock) = app.try_state::<ManagedGuiLock>() {
+        lock.release();
+    }
 }
 
 fn build_updater(
@@ -317,13 +320,6 @@ fn macos_app_bundle_root(exe: &Path) -> Option<std::path::PathBuf> {
 #[cfg(target_os = "macos")]
 fn relaunch_after_update(app: &tauri::AppHandle) {
     prepare_for_update_restart(app);
-    // Drop GuiLock before spawning the new GUI so the replacement process
-    // acquires gui.lock cleanly without racing the exiting process.
-    if let Some(lock) = app.try_state::<ManagedGuiLock>() {
-        if let Ok(mut guard) = lock.0.lock() {
-            drop(guard.take());
-        }
-    }
     let pid = std::process::id();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bundle_root) = macos_app_bundle_root(&exe) {
@@ -516,15 +512,16 @@ pub async fn install_and_relaunch_update(app: tauri::AppHandle) -> Result<(), St
         .map_err(|e| e.to_string())?;
 
     #[cfg(target_os = "macos")]
-    relaunch_after_update(&app);
+    {
+        relaunch_after_update(&app);
+        Ok(())
+    }
 
     #[cfg(not(target_os = "macos"))]
     {
         prepare_for_update_restart(&app);
         app.restart();
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
