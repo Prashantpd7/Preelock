@@ -1,18 +1,28 @@
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import process from 'node:process';
 
 const args = process.argv.slice(2);
 const hasConfigOverride = args.some(
   (arg) => arg === '--config' || arg === '-c' || arg.startsWith('--config='),
 );
-const finalArgs =
-  !process.env.TAURI_SIGNING_PRIVATE_KEY && !hasConfigOverride
-    ? [
-        '--config',
-        JSON.stringify({ bundle: { createUpdaterArtifacts: false } }),
-        ...args,
-      ]
-    : args;
+// Without a signing key, updater artifacts must be disabled. Pass the
+// override as a config FILE, not an inline JSON string: on Windows the build
+// runs through cmd.exe (shell: true), which strips the double quotes out of
+// the JSON, so Tauri receives {bundle:{createUpdaterArtifacts:false}} and
+// fails to parse it. A file path has no quotes to strip, on any platform.
+let finalArgs = args;
+if (!process.env.TAURI_SIGNING_PRIVATE_KEY && !hasConfigOverride) {
+  const configDir = mkdtempSync(join(tmpdir(), 'preelock-tauri-config-'));
+  const configPath = join(configDir, 'tauri.config.json');
+  writeFileSync(
+    configPath,
+    JSON.stringify({ bundle: { createUpdaterArtifacts: false } }),
+  );
+  finalArgs = ['--config', configPath, ...args];
+}
 const command = process.platform === 'win32' ? 'npx.cmd' : 'npx';
 const env = { ...process.env };
 if (
