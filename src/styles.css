@@ -3756,3 +3756,16 @@ button.screen-time-category:focus-visible {
   padding: 9px 14px;
   font-size: 12.5px;
 }
+.update-warning-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-color: rgba(224, 180, 92, 0.45);
+  background: rgba(224, 180, 92, 0.08);
+  color: var(--text);
+}
+:root[data-theme='light'] .update-warning-banner {
+  border-color: rgba(180, 120, 20, 0.4);
+  background: rgba(217, 155, 38, 0.1);
+}

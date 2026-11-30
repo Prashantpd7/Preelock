@@ -81,7 +81,10 @@ export function AppLayout() {
   }, [activePath]);
   return (
     <div className={`app-shell ${isPaused ? 'preelock-powered-off' : ''}`}>
-      <aside className="sidebar">
+      <aside
+        className="sidebar"
+        inert={updater.isAppBlocked ? true : undefined}
+      >
         <div className="sidebar-top" inert={isPaused ? true : undefined}>
           <NavLink to="/" className="brand">
             <img className="brand-icon" src={logo} alt="" />
@@ -119,9 +122,25 @@ export function AppLayout() {
           </button>
         </div>
       </aside>
-      <div className="main-shell" inert={isPaused ? true : undefined}>
+      <div
+        className="main-shell"
+        inert={isPaused || updater.isAppBlocked ? true : undefined}
+      >
         <main>
           <AppNotice />
+          {updater.warningMessage && (
+            <div className="notice update-warning-banner" role="status">
+              <span>{updater.warningMessage}</span>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Dismiss update warning"
+                onClick={updater.dismissWarning}
+              >
+                <X size={16} />
+              </button>
+            </div>
+          )}
           <ActiveSessionBanner />
           <BreakBar />
           <PreSessionWarning />
@@ -197,12 +216,14 @@ export function AppLayout() {
       <UpdatePrompt
         update={updater.pendingUpdate}
         open={updater.popupOpen}
+        mandatory={updater.mandatory}
         hasActiveSession={hasActiveSession}
         confirmActiveSession={updater.confirmActiveSession}
         installing={updater.installing}
         progress={updater.progress}
         installError={updater.installError}
         onDismiss={updater.dismissPopup}
+        onFailOpen={updater.failOpenAfterDownloadError}
         onCancelConfirm={updater.cancelActiveConfirm}
         onAction={(active) => void updater.triggerUpdate(active)}
       />

@@ -114,6 +114,11 @@ export function Modal({
           onClose?.();
         }
       }}
+      onKeyDown={(e) => {
+        if (hideClose && e.key === 'Escape') {
+          e.preventDefault();
+        }
+      }}
     >
       <div className="dialog-heading">
         <h2>{title}</h2>

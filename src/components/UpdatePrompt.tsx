@@ -19,23 +19,27 @@ function formatProgressLabel(progress: UpdateProgress | null): string {
 export function UpdatePrompt({
   update,
   open,
+  mandatory,
   hasActiveSession,
   confirmActiveSession,
   installing,
   progress,
   installError,
   onDismiss,
+  onFailOpen,
   onCancelConfirm,
   onAction,
 }: {
   update: UpdateCheckResult | null;
   open: boolean;
+  mandatory: boolean;
   hasActiveSession: boolean;
   confirmActiveSession: boolean;
   installing: boolean;
   progress: UpdateProgress | null;
   installError: string;
   onDismiss: () => void;
+  onFailOpen: () => void;
   onCancelConfirm: () => void;
   onAction: (hasActiveSession: boolean) => void;
 }) {
@@ -43,17 +47,21 @@ export function UpdatePrompt({
 
   const isStore = update.channel === 'microsoft_store';
   const notes = update.notes.trim();
+  const allowFailOpen = Boolean(installError);
+  const lockModal = installing || (mandatory && !allowFailOpen);
 
   return (
     <Modal
       title="Update Preelock"
       className="update-dialog"
-      hideClose={installing}
-      onClose={onDismiss}
+      hideClose={lockModal}
+      onClose={lockModal ? undefined : onDismiss}
     >
       <div className="dialog-stack update-dialog-body">
         <p className="update-subtitle">
-          Update Preelock — version {update.version} is available
+          {mandatory
+            ? `Update required — Preelock version ${update.version} must be installed to continue`
+            : `Update Preelock — version ${update.version} is available`}
         </p>
 
         {notes && !confirmActiveSession && (
@@ -95,6 +103,16 @@ export function UpdatePrompt({
         <div className="update-actions">
           {confirmActiveSession && !isStore ? (
             <>
+              {allowFailOpen && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={installing}
+                  onClick={onFailOpen}
+                >
+                  Continue for now
+                </button>
+              )}
               <button
                 type="button"
                 className="secondary"
@@ -113,14 +131,26 @@ export function UpdatePrompt({
             </>
           ) : (
             <>
-              <button
-                type="button"
-                className="secondary"
-                disabled={installing}
-                onClick={onDismiss}
-              >
-                Later
-              </button>
+              {!mandatory && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={installing}
+                  onClick={onDismiss}
+                >
+                  Later
+                </button>
+              )}
+              {mandatory && allowFailOpen && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={installing}
+                  onClick={onFailOpen}
+                >
+                  Continue for now
+                </button>
+              )}
               <button
                 type="button"
                 disabled={installing}
@@ -130,7 +160,9 @@ export function UpdatePrompt({
                   ? 'Update in Microsoft Store'
                   : installing
                     ? 'Updating…'
-                    : 'Update and relaunch'}
+                    : installError
+                      ? 'Retry update'
+                      : 'Update'}
               </button>
             </>
           )}

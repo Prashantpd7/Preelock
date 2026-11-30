@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { AppLayout } from '../layouts/AppLayout';
 import { useAppStore } from '../state/store';
@@ -55,6 +55,8 @@ describe('In-app auto-update', () => {
   it('shows nothing when already up to date', async () => {
     mocked.checkForUpdate.mockResolvedValue({
       available: false,
+      required: false,
+      check_failed: false,
       version: '',
       notes: '',
       pub_date: '',
@@ -62,7 +64,7 @@ describe('In-app auto-update', () => {
       store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
     });
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/']}>
         <AppLayout />
       </MemoryRouter>,
@@ -73,35 +75,70 @@ describe('In-app auto-update', () => {
       screen.queryByText(/Update Preelock — version/),
     ).not.toBeInTheDocument();
     expect(
+      screen.queryByText(/Update required — Preelock version/),
+    ).not.toBeInTheDocument();
+    expect(
       screen.queryByRole('button', { name: /Update Preelock v/ }),
     ).not.toBeInTheDocument();
+    expect(container.querySelector('.main-shell')).not.toHaveAttribute('inert');
     expect(mocked.notifyUpdateAvailable).not.toHaveBeenCalled();
   });
 
-  it('fails silently with no popup, button, or error when update endpoint is unreachable', async () => {
+  it('fails open with a warning when updates.json is unreachable', async () => {
+    mocked.checkForUpdate.mockResolvedValue({
+      available: false,
+      required: false,
+      check_failed: true,
+      version: '',
+      notes: '',
+      pub_date: '',
+      channel: 'direct',
+      store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+
+    expect(
+      screen.queryByText(/Update required — Preelock version/),
+    ).not.toBeInTheDocument();
+    expect(container.querySelector('.main-shell')).not.toHaveAttribute('inert');
+    expect(container.querySelector('.sidebar')).not.toHaveAttribute('inert');
+    expect(
+      screen.getByText(
+        /Could not check for updates — update server is unreachable/,
+      ),
+    ).toBeInTheDocument();
+    expect(mocked.notifyUpdateAvailable).not.toHaveBeenCalled();
+  });
+
+  it('fails open with a warning when checkForUpdate rejects', async () => {
     mocked.checkForUpdate.mockRejectedValue(new Error('Network offline'));
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/']}>
         <AppLayout />
       </MemoryRouter>,
     );
     await flushMicrotasks();
 
+    expect(container.querySelector('.main-shell')).not.toHaveAttribute('inert');
     expect(
-      screen.queryByText(/Update Preelock — version/),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole('button', { name: /Update Preelock v/ }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText(/Network offline/)).not.toBeInTheDocument();
-    expect(mocked.notifyUpdateAvailable).not.toHaveBeenCalled();
+      screen.getByText(
+        /Could not check for updates — update server is unreachable/,
+      ),
+    ).toBeInTheDocument();
   });
 
-  it('shows popup once per launch, permanent bottom-left button after Later, and notifies at most once per 6h cycle', async () => {
-    vi.useFakeTimers();
+  it('enforces mandatory blocking update for direct installs with no Later or close button', async () => {
     mocked.checkForUpdate.mockResolvedValue({
       available: true,
+      required: false,
+      check_failed: false,
       version: '0.5.22',
       notes: 'Bug fixes and performance improvements.',
       pub_date: '2026-11-29T12:00:00Z',
@@ -109,63 +146,97 @@ describe('In-app auto-update', () => {
       store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
     });
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/']}>
         <AppLayout />
       </MemoryRouter>,
     );
-    await act(async () => {
-      vi.advanceTimersByTime(0);
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
+    await flushMicrotasks();
 
+    const dialog = container.querySelector<HTMLDialogElement>(
+      'dialog.update-dialog',
+    )!;
+    expect(dialog).not.toBeNull();
     expect(
-      screen.getByText('Update Preelock — version 0.5.22 is available'),
+      screen.getByText(
+        'Update required — Preelock version 0.5.22 must be installed to continue',
+      ),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('button', { name: 'Update and relaunch' }),
+      within(dialog).getByRole('button', { name: 'Update' }),
     ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Later' })).toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole('button', { name: 'Later' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByRole('button', { name: 'Close dialog' }),
+    ).not.toBeInTheDocument();
+    expect(container.querySelector('.main-shell')).toHaveAttribute('inert');
+    expect(container.querySelector('.sidebar')).toHaveAttribute('inert');
+
+    // Escape cannot dismiss the mandatory dialog.
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(
+      screen.getByText(
+        'Update required — Preelock version 0.5.22 must be installed to continue',
+      ),
+    ).toBeInTheDocument();
+
     expect(mocked.notifyUpdateAvailable).toHaveBeenCalledTimes(1);
     expect(mocked.notifyUpdateAvailable).toHaveBeenCalledWith('0.5.22');
 
-    // Dismissing shows the permanent bottom-left button.
-    fireEvent.click(screen.getByRole('button', { name: 'Later' }));
-    expect(
-      screen.queryByText('Update Preelock — version 0.5.22 is available'),
-    ).not.toBeInTheDocument();
-    const sidebarBtn = screen.getByRole('button', {
-      name: 'Update Preelock v0.5.22',
-    });
-    expect(sidebarBtn).toBeInTheDocument();
-
-    // Advancing 6 hours runs a second check: popup stays dismissed, notification fires once for the new cycle.
     await act(async () => {
-      vi.advanceTimersByTime(UPDATE_CHECK_INTERVAL_MS);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(mocked.checkForUpdate).toHaveBeenCalledTimes(2);
-    expect(
-      screen.queryByText('Update Preelock — version 0.5.22 is available'),
-    ).not.toBeInTheDocument();
-    expect(mocked.notifyUpdateAvailable).toHaveBeenCalledTimes(2);
-
-    // Clicking the sidebar button reopens the popup and clicking Update installs.
-    fireEvent.click(sidebarBtn);
-    expect(
-      screen.getByText('Update Preelock — version 0.5.22 is available'),
-    ).toBeInTheDocument();
-
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole('button', { name: 'Update and relaunch' }),
-      );
+      fireEvent.click(screen.getByRole('button', { name: 'Update' }));
     });
     expect(mocked.installAndRelaunchUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails open with warning if direct update download fails', async () => {
+    mocked.checkForUpdate.mockResolvedValue({
+      available: true,
+      required: true,
+      check_failed: false,
+      version: '0.5.22',
+      notes: '',
+      pub_date: '2026-11-29T12:00:00Z',
+      channel: 'direct',
+      store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+    });
+    mocked.installAndRelaunchUpdate.mockRejectedValue(
+      new Error('Download timed out'),
+    );
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+
+    expect(
+      screen.queryByRole('button', { name: 'Continue for now' }),
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    });
+
+    expect(screen.getByText('Download timed out')).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Retry update' }),
+    ).toBeInTheDocument();
+    const continueBtn = screen.getByRole('button', {
+      name: 'Continue for now',
+    });
+    fireEvent.click(continueBtn);
+
+    expect(container.querySelector('.main-shell')).not.toHaveAttribute('inert');
+    expect(
+      screen.getByText(/Update v0\.5\.22 failed to download/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Update Preelock v0.5.22' }),
+    ).toBeInTheDocument();
   });
 
   it('warns before restarting when a focus session is active', async () => {
@@ -191,6 +262,8 @@ describe('In-app auto-update', () => {
     useAppStore.setState({ data: activeSnapshot });
     mocked.checkForUpdate.mockResolvedValue({
       available: true,
+      required: true,
+      check_failed: false,
       version: '0.5.22',
       notes: '',
       pub_date: '',
@@ -205,9 +278,7 @@ describe('In-app auto-update', () => {
     );
     await flushMicrotasks();
 
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Update and relaunch' }),
-    );
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
     expect(
       screen.getByText(
         'You have an active session. Updating will restart Preelock — your session and blocks will resume after restart.',
@@ -215,6 +286,13 @@ describe('In-app auto-update', () => {
     ).toBeInTheDocument();
     expect(mocked.installAndRelaunchUpdate).not.toHaveBeenCalled();
 
+    // Cancelling confirmation returns to the mandatory dialog without dismissing it.
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(
+      screen.queryByRole('button', { name: 'Later' }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
     await act(async () => {
       fireEvent.click(
         screen.getByRole('button', { name: 'Update and relaunch' }),
@@ -223,28 +301,74 @@ describe('In-app auto-update', () => {
     expect(mocked.installAndRelaunchUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it('never self-updates on Microsoft Store builds and opens the Store listing instead', async () => {
-    mocked.checkForUpdate.mockResolvedValue({
-      available: true,
-      version: '0.5.22',
-      notes: '',
-      pub_date: '',
-      channel: 'microsoft_store',
-      store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
-    });
+  it('keeps optional Store update non-blocking when required is false and enforces mandatory Store update once required flips to true', async () => {
+    vi.useFakeTimers();
+    mocked.checkForUpdate
+      .mockResolvedValueOnce({
+        available: true,
+        required: false,
+        check_failed: false,
+        version: '0.5.22',
+        notes: '',
+        pub_date: '2026-11-29T12:00:00Z',
+        channel: 'microsoft_store',
+        store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+      })
+      .mockResolvedValueOnce({
+        available: true,
+        required: true,
+        check_failed: false,
+        version: '0.5.22',
+        notes: '',
+        pub_date: '2026-11-29T12:00:00Z',
+        channel: 'microsoft_store',
+        store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+      });
 
-    render(
+    const { container } = render(
       <MemoryRouter initialEntries={['/']}>
         <AppLayout />
       </MemoryRouter>,
     );
-    await flushMicrotasks();
+    await act(async () => {
+      vi.advanceTimersByTime(0);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Optional while required=false: Later is available and main app is not blocked.
+    expect(
+      screen.getByText('Update Preelock — version 0.5.22 is available'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Later' })).toBeInTheDocument();
+    expect(container.querySelector('.main-shell')).not.toHaveAttribute('inert');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Later' }));
+    expect(
+      screen.getByRole('button', { name: 'Update Preelock v0.5.22' }),
+    ).toBeInTheDocument();
+
+    // After 6h check returns required=true, mandatory block engages immediately.
+    await act(async () => {
+      vi.advanceTimersByTime(UPDATE_CHECK_INTERVAL_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      screen.getByText(
+        'Update required — Preelock version 0.5.22 must be installed to continue',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Later' }),
+    ).not.toBeInTheDocument();
+    expect(container.querySelector('.main-shell')).toHaveAttribute('inert');
 
     const storeBtn = screen.getByRole('button', {
       name: 'Update in Microsoft Store',
     });
-    expect(storeBtn).toBeInTheDocument();
-
     await act(async () => {
       fireEvent.click(storeBtn);
     });

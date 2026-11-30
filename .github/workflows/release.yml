@@ -194,36 +194,86 @@ jobs:
         with:
           name: release-extension
           path: installers/extension
-      - name: Publish all installers together as a public beta
+      - name: Publish release and sync public website downloads
         env:
           GH_TOKEN: ${{ github.token }}
+          WEBSITE_REPO_TOKEN: ${{ secrets.WEBSITE_REPO_TOKEN }}
+          WEBSITE_REPO_URL: https://github.com/Prashantpd7/Preelock-Productivity-App.git
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
+          if [ -z "${WEBSITE_REPO_TOKEN:-}" ]; then
+            echo "::error::Missing WEBSITE_REPO_TOKEN secret in ${GITHUB_REPOSITORY}. Create a fine-grained PAT with Contents: Read and write on Prashantpd7/Preelock-Productivity-App and store it as WEBSITE_REPO_TOKEN."
+            exit 1
+          fi
+
+          askpass="$(mktemp)"
+          trap 'rm -f "$askpass"' EXIT
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *) printf '%s\n' "$WEBSITE_REPO_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+
+          if ! GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git ls-remote "$WEBSITE_REPO_URL" HEAD >/dev/null 2>&1; then
+            echo "::error::WEBSITE_REPO_TOKEN cannot access ${WEBSITE_REPO_URL}. Verify the token has Contents: Read and write on Prashantpd7/Preelock-Productivity-App."
+            exit 1
+          fi
+
           cd installers
-          arm_dmg="$(find arm64 -type f -name '*.dmg' -print -quit)"
-          intel_dmg="$(find intel -type f -name '*.dmg' -print -quit)"
+          arm_dmg="$(find arm64 -type f -name '*.dmg' -print -quit || true)"
+          intel_dmg="$(find intel -type f -name '*.dmg' -print -quit || true)"
           arm_tar="$(find arm64 -type f -name '*.app.tar.gz' -print -quit || true)"
           arm_sig="$(find arm64 -type f -name '*.app.tar.gz.sig' -print -quit || true)"
           intel_tar="$(find intel -type f -name '*.app.tar.gz' -print -quit || true)"
           intel_sig="$(find intel -type f -name '*.app.tar.gz.sig' -print -quit || true)"
-          windows_exe="$(find windows -type f -path '*/nsis/*.exe' -print -quit)"
+          windows_exe="$(find windows -type f -path '*/nsis/*.exe' -print -quit || true)"
           windows_sig="$(find windows -type f -path '*/nsis/*.exe.sig' -print -quit || true)"
-          windows_msix="$(find windows -type f -name '*.msix' -print -quit)"
-          windows_info="$(find windows -type f -name 'msix-build-info.json' -print -quit)"
-          extension_zip="$(find extension -type f -name 'preelock-focus-extension-v*-chrome-web-store.zip' -print -quit)"
-          test -n "$arm_dmg" -a -n "$intel_dmg" -a -n "$windows_exe" -a -n "$windows_msix" -a -n "$windows_info" -a -n "$extension_zip"
+          windows_msix="$(find windows -type f -name '*.msix' -print -quit || true)"
+          windows_info="$(find windows -type f -name 'msix-build-info.json' -print -quit || true)"
+          extension_zip="$(find extension -type f -name 'preelock-focus-extension-v*-chrome-web-store.zip' -print -quit || true)"
+
+          missing=()
+          [ -n "$arm_dmg" ] || missing+=("arm64 .dmg")
+          [ -n "$intel_dmg" ] || missing+=("intel .dmg")
+          [ -n "$windows_exe" ] || missing+=("windows nsis .exe")
+          [ -n "$windows_msix" ] || missing+=("windows .msix")
+          [ -n "$windows_info" ] || missing+=("msix-build-info.json")
+          [ -n "$extension_zip" ] || missing+=("extension .zip")
+          [ -n "$arm_tar" ] || missing+=("arm64 .app.tar.gz")
+          [ -n "$arm_sig" ] && [ -s "$arm_sig" ] || missing+=("arm64 .app.tar.gz.sig")
+          [ -n "$intel_tar" ] || missing+=("intel .app.tar.gz")
+          [ -n "$intel_sig" ] && [ -s "$intel_sig" ] || missing+=("intel .app.tar.gz.sig")
+          [ -n "$windows_sig" ] && [ -s "$windows_sig" ] || missing+=("windows .exe.sig")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing or empty required release/updater artifacts: ${missing[*]}. Refusing to publish a release without updates.json."
+            exit 1
+          fi
+
           cp "$arm_dmg" "Preelock-macOS-Apple-Silicon.dmg"
           cp "$intel_dmg" "Preelock-macOS-Intel.dmg"
           cp "$windows_exe" "Preelock-Windows-Setup.exe"
           cp "$windows_msix" "Preelock-Windows-MSIX.msix"
           cp "$windows_info" "msix-build-info.json"
           cp "$extension_zip" "preelock-focus-extension-v${VERSION}-chrome-web-store.zip"
-          test -f "Preelock-macOS-Apple-Silicon.dmg"
-          test -f "Preelock-macOS-Intel.dmg"
-          test -f "Preelock-Windows-Setup.exe"
-          test -f "Preelock-Windows-MSIX.msix"
-          test -f "preelock-focus-extension-v${VERSION}-chrome-web-store.zip"
+          cp "$arm_tar" "Preelock-macOS-Apple-Silicon.app.tar.gz"
+          cp "$arm_sig" "Preelock-macOS-Apple-Silicon.app.tar.gz.sig"
+          cp "$intel_tar" "Preelock-macOS-Intel.app.tar.gz"
+          cp "$intel_sig" "Preelock-macOS-Intel.app.tar.gz.sig"
+          cp "$windows_sig" "Preelock-Windows-Setup.exe.sig"
+
+          node ../scripts/updater-manifest.mjs generate \
+            --version "$VERSION" \
+            --notes-file ../docs/RELEASE_NOTES.md \
+            --arm-sig "Preelock-macOS-Apple-Silicon.app.tar.gz.sig" \
+            --intel-sig "Preelock-macOS-Intel.app.tar.gz.sig" \
+            --win-sig "Preelock-Windows-Setup.exe.sig" \
+            --out "updates.json"
+
+          sha256sum *.dmg *.exe *.msix *.zip > SHA256SUMS.txt
           assets=(
             "Preelock-macOS-Apple-Silicon.dmg"
             "Preelock-macOS-Intel.dmg"
@@ -232,50 +282,14 @@ jobs:
             "preelock-focus-extension-v${VERSION}-chrome-web-store.zip"
             SHA256SUMS.txt
             msix-build-info.json
+            "Preelock-macOS-Apple-Silicon.app.tar.gz"
+            "Preelock-macOS-Apple-Silicon.app.tar.gz.sig"
+            "Preelock-macOS-Intel.app.tar.gz"
+            "Preelock-macOS-Intel.app.tar.gz.sig"
+            "Preelock-Windows-Setup.exe.sig"
+            "updates.json"
           )
-          if [ -n "$arm_tar" ] && [ -n "$arm_sig" ] && [ -n "$intel_tar" ] && [ -n "$intel_sig" ] && [ -n "$windows_sig" ]; then
-            cp "$arm_tar" "Preelock-macOS-Apple-Silicon.app.tar.gz"
-            cp "$arm_sig" "Preelock-macOS-Apple-Silicon.app.tar.gz.sig"
-            cp "$intel_tar" "Preelock-macOS-Intel.app.tar.gz"
-            cp "$intel_sig" "Preelock-macOS-Intel.app.tar.gz.sig"
-            cp "$windows_sig" "Preelock-Windows-Setup.exe.sig"
-            node -e '
-              const fs = require("node:fs");
-              const version = process.env.VERSION;
-              const repo = process.env.GITHUB_REPOSITORY;
-              const notes = fs.readFileSync("../docs/RELEASE_NOTES.md", "utf8").trim();
-              const base = `https://github.com/${repo}/releases/download/v${version}`;
-              const manifest = {
-                version,
-                notes,
-                pub_date: new Date().toISOString(),
-                platforms: {
-                  "darwin-aarch64": {
-                    signature: fs.readFileSync("Preelock-macOS-Apple-Silicon.app.tar.gz.sig", "utf8").trim(),
-                    url: `${base}/Preelock-macOS-Apple-Silicon.app.tar.gz`,
-                  },
-                  "darwin-x86_64": {
-                    signature: fs.readFileSync("Preelock-macOS-Intel.app.tar.gz.sig", "utf8").trim(),
-                    url: `${base}/Preelock-macOS-Intel.app.tar.gz`,
-                  },
-                  "windows-x86_64": {
-                    signature: fs.readFileSync("Preelock-Windows-Setup.exe.sig", "utf8").trim(),
-                    url: `${base}/Preelock-Windows-Setup.exe`,
-                  },
-                },
-              };
-              fs.writeFileSync("updates.json", JSON.stringify(manifest, null, 2) + "\n");
-            '
-            assets+=(
-              "Preelock-macOS-Apple-Silicon.app.tar.gz"
-              "Preelock-macOS-Apple-Silicon.app.tar.gz.sig"
-              "Preelock-macOS-Intel.app.tar.gz"
-              "Preelock-macOS-Intel.app.tar.gz.sig"
-              "Preelock-Windows-Setup.exe.sig"
-              "updates.json"
-            )
-          fi
-          sha256sum *.dmg *.exe *.msix *.zip > SHA256SUMS.txt
+
           cp ../docs/RELEASE_NOTES.md RELEASE_NOTES.md
           {
             printf '\n## Installation\n\n'
@@ -288,9 +302,9 @@ jobs:
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             gh release upload "v$VERSION" --clobber "${assets[@]}"
             gh release edit "v$VERSION" --title "Preelock $VERSION — Free public beta" \
-              --notes-file RELEASE_NOTES.md --draft=false --prerelease
+              --notes-file RELEASE_NOTES.md --draft=false --prerelease=false --latest
           else
-            gh release create "v$VERSION" --target "$GITHUB_SHA" --draft --prerelease \
+            gh release create "v$VERSION" --target "$GITHUB_SHA" --draft \
               --title "Preelock $VERSION — Free public beta" --notes-file RELEASE_NOTES.md \
               "${assets[@]}"
           fi
@@ -298,17 +312,76 @@ jobs:
           gh release download "v$VERSION" --dir downloaded --pattern '*.dmg' --pattern '*.exe' --pattern '*.msix' --pattern '*.zip'
           cp SHA256SUMS.txt downloaded/
           (cd downloaded && sha256sum --check SHA256SUMS.txt)
-          gh release edit "v$VERSION" --draft=false --prerelease
-          if [ -f updates.json ]; then
-            pages_dir="$(mktemp -d)"
-            git clone --depth 1 --branch main "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$pages_dir"
-            cp updates.json "$pages_dir/updates.json"
-            git -C "$pages_dir" config user.name "github-actions[bot]"
-            git -C "$pages_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git -C "$pages_dir" add updates.json
-            if ! git -C "$pages_dir" diff --cached --quiet; then
-              git -C "$pages_dir" commit -m "chore(release): publish updates.json for v${VERSION} [skip ci]"
-              git -C "$pages_dir" push origin main
+          gh release edit "v$VERSION" --draft=false --prerelease=false --latest
+
+          site_dir="$(mktemp -d)"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch main "$WEBSITE_REPO_URL" "$site_dir"
+          mkdir -p "$site_dir/public/downloads"
+          cp "updates.json" "$site_dir/public/updates.json"
+          cp "Preelock-macOS-Apple-Silicon.dmg" "$site_dir/public/downloads/Preelock-macOS-Apple-Silicon.dmg"
+          cp "Preelock-macOS-Intel.dmg" "$site_dir/public/downloads/Preelock-macOS-Intel.dmg"
+          cp "Preelock-Windows-Setup.exe" "$site_dir/public/downloads/Preelock-Windows-Setup.exe"
+          cp "Preelock-macOS-Apple-Silicon.app.tar.gz" "$site_dir/public/downloads/Preelock-macOS-Apple-Silicon.app.tar.gz"
+          cp "Preelock-macOS-Apple-Silicon.app.tar.gz.sig" "$site_dir/public/downloads/Preelock-macOS-Apple-Silicon.app.tar.gz.sig"
+          cp "Preelock-macOS-Intel.app.tar.gz" "$site_dir/public/downloads/Preelock-macOS-Intel.app.tar.gz"
+          cp "Preelock-macOS-Intel.app.tar.gz.sig" "$site_dir/public/downloads/Preelock-macOS-Intel.app.tar.gz.sig"
+          cp "Preelock-Windows-Setup.exe.sig" "$site_dir/public/downloads/Preelock-Windows-Setup.exe.sig"
+          (
+            cd "$site_dir/public/downloads"
+            sha256sum \
+              Preelock-macOS-Apple-Silicon.dmg \
+              Preelock-macOS-Intel.dmg \
+              Preelock-Windows-Setup.exe > SHA256SUMS.txt
+          )
+          git -C "$site_dir" config user.name "github-actions[bot]"
+          git -C "$site_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$site_dir" add public/updates.json public/downloads/
+          if ! git -C "$site_dir" diff --cached --quiet; then
+            git -C "$site_dir" commit -m "chore(release): publish v${VERSION} installers and updates.json"
+            if ! GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$site_dir" push origin main; then
+              GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$site_dir" pull --rebase origin main
+              GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$site_dir" push origin main
             fi
-            rm -rf "$pages_dir"
           fi
+          rm -rf "$site_dir"
+  store_submit:
+    needs: [validate, publish]
+    runs-on: ubuntu-24.04
+    steps:
+      - id: check_secrets
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          if [ -n "${AZURE_AD_TENANT_ID:-}" ] && [ -n "${AZURE_AD_APPLICATION_CLIENT_ID:-}" ] && [ -n "${AZURE_AD_APPLICATION_SECRET:-}" ] && [ -n "${SELLER_ID:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Microsoft Store submission secrets are not configured; upload Preelock-Windows-MSIX.msix manually in Partner Center." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.check_secrets.outputs.configured == 'true'
+        with:
+          name: release-windows-x64
+          path: store-msix
+      - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        if: steps.check_secrets.outputs.configured == 'true'
+      - name: Configure and submit MSIX to Microsoft Store
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          set -euo pipefail
+          msix="$(find store-msix -type f -name '*.msix' -print -quit)"
+          test -n "$msix"
+          msstore reconfigure \
+            --tenantId "$AZURE_AD_TENANT_ID" \
+            --sellerId "$SELLER_ID" \
+            --clientId "$AZURE_AD_APPLICATION_CLIENT_ID" \
+            --clientSecret "$AZURE_AD_APPLICATION_SECRET"
+          msstore publish "$msix" --appId 9MSZQ1BG05P6 --uploadTimeout 600

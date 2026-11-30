@@ -1,0 +1,72 @@
+name: Flip Store mandatory update after 48 hours
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: flip-update-required
+  cancel-in-progress: false
+jobs:
+  flip-required:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.13.1
+      - name: Check and flip required=true in public updates.json when 48h elapsed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBSITE_REPO_TOKEN: ${{ secrets.WEBSITE_REPO_TOKEN }}
+          WEBSITE_REPO_URL: https://github.com/Prashantpd7/Preelock-Productivity-App.git
+        run: |
+          set -euo pipefail
+          if [ -z "${WEBSITE_REPO_TOKEN:-}" ]; then
+            echo "::error::Missing WEBSITE_REPO_TOKEN secret in ${GITHUB_REPOSITORY}."
+            exit 1
+          fi
+
+          latest_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          if [ -z "$latest_tag" ]; then
+            echo "No published non-prerelease GitHub release found yet; skipping."
+            exit 0
+          fi
+
+          askpass="$(mktemp)"
+          site_dir="$(mktemp -d)"
+          trap 'rm -f "$askpass"; rm -rf "$site_dir"' EXIT
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *) printf '%s\n' "$WEBSITE_REPO_TOKEN" ;;
+          esac
+          EOF
+          chmod 700 "$askpass"
+
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git clone --depth 1 --branch main "$WEBSITE_REPO_URL" "$site_dir"
+          manifest_path="$site_dir/public/updates.json"
+          if [ ! -f "$manifest_path" ]; then
+            echo "No public/updates.json found in website repo yet; skipping."
+            exit 0
+          fi
+
+          node scripts/updater-manifest.mjs flip \
+            --manifest "$manifest_path" \
+            --latest-version "$latest_tag"
+
+          if ! git -C "$site_dir" diff --quiet -- public/updates.json; then
+            version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).version)' "$manifest_path")"
+            git -C "$site_dir" config user.name "github-actions[bot]"
+            git -C "$site_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git -C "$site_dir" add public/updates.json
+            git -C "$site_dir" commit -m "chore(release): mark v${version} mandatory after 48h [skip ci]"
+            if ! GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$site_dir" push origin main; then
+              GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$site_dir" pull --rebase origin main
+              GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 git -C "$site_dir" push origin main
+            fi
+          fi

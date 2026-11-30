@@ -30,6 +30,8 @@ pub enum InstallChannel {
 #[derive(Clone, Debug, Serialize)]
 pub struct UpdateCheckResult {
     pub available: bool,
+    pub required: bool,
+    pub check_failed: bool,
     pub version: String,
     pub notes: String,
     pub pub_date: String,
@@ -41,6 +43,8 @@ impl UpdateCheckResult {
     fn none(channel: InstallChannel) -> Self {
         Self {
             available: false,
+            required: false,
+            check_failed: false,
             version: String::new(),
             notes: String::new(),
             pub_date: String::new(),
@@ -48,6 +52,23 @@ impl UpdateCheckResult {
             store_url: STORE_UPDATE_URL.to_string(),
         }
     }
+
+    fn failed(channel: InstallChannel) -> Self {
+        Self {
+            check_failed: true,
+            ..Self::none(channel)
+        }
+    }
+}
+
+/// Parses the optional `"required"` boolean from an `updates.json` payload.
+/// Defaults to `false` when absent or non-boolean so Store builds never enforce
+/// a mandatory update before the Store submission goes live.
+pub fn parse_required_flag(raw_json: &serde_json::Value) -> bool {
+    raw_json
+        .get("required")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 #[derive(Default)]
@@ -215,7 +236,7 @@ pub fn prepare_orderly_checkpoint_if_active(data_dir: &Path) -> Result<bool, Str
     };
     let existing =
         crate::lifecycle::read_checkpoint(&lifecycle_path).and_then(|c| c.active_session);
-    let summary = existing.unwrap_or_else(|| crate::lifecycle::SessionCheckpoint {
+    let mut summary = existing.unwrap_or_else(|| crate::lifecycle::SessionCheckpoint {
         session_id: session.id.clone(),
         kind: if session.schedule_id.is_some() {
             "scheduled".into()
@@ -240,6 +261,8 @@ pub fn prepare_orderly_checkpoint_if_active(data_dir: &Path) -> Result<bool, Str
         last_checkpoint_ms: now,
         last_enforcement_at_ms: Some(now),
     });
+    summary.recovery_status = "updater_restart".into();
+    summary.last_checkpoint_ms = now;
     crate::lifecycle::write_session_checkpoint(
         &lifecycle_path,
         crate::lifecycle::current_boot_id(),
@@ -365,16 +388,17 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Checks the configured update endpoint silently. Network/endpoint errors never
-/// surface to the user and instead resolve to `available: false`.
+/// Checks the configured update endpoint silently. Network/endpoint errors
+/// fail open (`available: false`, `check_failed: true`) so the app still opens
+/// with a warning rather than locking the user out.
 #[tauri::command]
 pub async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateCheckResult, String> {
     let channel = install_channel();
     let updater = match build_updater(&app) {
         Ok(u) => u,
         Err(err) => {
-            log::debug!("[UPDATER] Could not initialize updater: {err}");
-            return Ok(UpdateCheckResult::none(channel));
+            log::warn!("[UPDATER] Could not initialize updater (fail-open): {err}");
+            return Ok(UpdateCheckResult::failed(channel));
         }
     };
     let update = match updater.check().await {
@@ -388,16 +412,19 @@ pub async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateCheckResult
             return Ok(UpdateCheckResult::none(channel));
         }
         Err(err) => {
-            log::debug!("[UPDATER] Silent check failure: {err}");
-            return Ok(UpdateCheckResult::none(channel));
+            log::warn!("[UPDATER] Update check failed (fail-open): {err}");
+            return Ok(UpdateCheckResult::failed(channel));
         }
     };
     let current = app.package_info().version.to_string();
     if !is_strictly_newer(&current, &update.version) {
         return Ok(UpdateCheckResult::none(channel));
     }
+    let required = parse_required_flag(&update.raw_json);
     let result = UpdateCheckResult {
         available: true,
+        required,
+        check_failed: false,
         version: update.version.clone(),
         notes: update.body.clone().unwrap_or_default(),
         pub_date: update
@@ -644,6 +671,25 @@ mod tests {
         // Simulate updater restart preparing the orderly checkpoint before exiting/restarting.
         assert!(prepare_orderly_checkpoint_if_active(dir.path()).unwrap());
 
+        // Even if the background engine ticks once more before being stopped by the
+        // installer and writes orderly=false, the updater_restart marker must remain intact.
+        let lifecycle_path = db_path.with_extension("lifecycle.json");
+        let existing_summary = crate::lifecycle::read_checkpoint(&lifecycle_path)
+            .and_then(|c| c.active_session)
+            .expect("updater restart checkpoint written");
+        crate::lifecycle::write_session_checkpoint(
+            &lifecycle_path,
+            crate::lifecycle::current_boot_id(),
+            false,
+            Some(existing_summary),
+        )
+        .unwrap();
+        assert!(
+            crate::lifecycle::read_checkpoint(&lifecycle_path)
+                .unwrap()
+                .orderly
+        );
+
         // Even if the background engine had to restart on the same boot, startup_safety_net
         // must preserve the active session and its blocks instead of ending it.
         crate::startup_safety_net(dir.path());
@@ -660,6 +706,13 @@ mod tests {
         ));
         assert_eq!(recovered.remaining_ms, 45 * 60_000);
         assert_eq!(recovered.focus.domains, vec!["youtube.com".to_string()]);
+        assert_eq!(recovered.focus.apps, vec!["com.apple.TextEdit".to_string()]);
+
+        // Simulate the restarted background engine consuming the orderly marker at startup.
+        let resume =
+            crate::lifecycle::startup(&lifecycle_path, crate::lifecycle::current_boot_id())
+                .unwrap();
+        assert!(resume);
 
         // Re-opening the engine resumes the live session and keeps its blocks intact.
         let engine = crate::engine::Engine::open(&db_path).unwrap();
@@ -675,6 +728,26 @@ mod tests {
         ));
         assert_eq!(resumed.remaining_ms, 45 * 60_000);
         assert_eq!(resumed.focus.domains, vec!["youtube.com".to_string()]);
+        assert_eq!(resumed.focus.apps, vec!["com.apple.TextEdit".to_string()]);
+    }
+
+    #[test]
+    fn required_flag_and_fail_open_result_behave_safely() {
+        assert!(!parse_required_flag(&serde_json::json!({})));
+        assert!(!parse_required_flag(
+            &serde_json::json!({ "required": false })
+        ));
+        assert!(!parse_required_flag(
+            &serde_json::json!({ "required": "true" })
+        ));
+        assert!(parse_required_flag(
+            &serde_json::json!({ "required": true })
+        ));
+
+        let failed = UpdateCheckResult::failed(InstallChannel::Direct);
+        assert!(!failed.available);
+        assert!(!failed.required);
+        assert!(failed.check_failed);
     }
 
     #[test]
@@ -685,7 +758,7 @@ mod tests {
         let pubkey = conf["plugins"]["updater"]["pubkey"].as_str().unwrap();
         assert!(!pubkey.trim().is_empty());
         let endpoints = conf["plugins"]["updater"]["endpoints"].as_array().unwrap();
-        assert!(!endpoints.is_empty());
+        assert_eq!(endpoints.len(), 2);
         for ep in endpoints {
             let url = ep.as_str().unwrap();
             assert!(
@@ -695,7 +768,11 @@ mod tests {
         }
         assert_eq!(
             endpoints[0].as_str().unwrap(),
-            "https://prashantpd7.github.io/Preelock/updates.json"
+            "https://preelock.vercel.app/updates.json"
+        );
+        assert_eq!(
+            endpoints[1].as_str().unwrap(),
+            "https://raw.githubusercontent.com/Prashantpd7/Preelock-Productivity-App/main/public/updates.json"
         );
     }
 
@@ -705,18 +782,19 @@ mod tests {
             "version": "0.5.22",
             "notes": "Release notes",
             "pub_date": "2026-11-29T17:00:00Z",
+            "required": false,
             "platforms": {
                 "darwin-aarch64": {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=",
-                    "url": "https://github.com/Prashantpd7/Preelock/releases/download/v0.5.22/Preelock-macOS-Apple-Silicon.app.tar.gz"
+                    "url": "https://preelock.vercel.app/downloads/Preelock-macOS-Apple-Silicon.app.tar.gz"
                 },
                 "darwin-x86_64": {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=",
-                    "url": "https://github.com/Prashantpd7/Preelock/releases/download/v0.5.22/Preelock-macOS-Intel.app.tar.gz"
+                    "url": "https://preelock.vercel.app/downloads/Preelock-macOS-Intel.app.tar.gz"
                 },
                 "windows-x86_64": {
                     "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZQo=",
-                    "url": "https://github.com/Prashantpd7/Preelock/releases/download/v0.5.22/Preelock-Windows-Setup.exe"
+                    "url": "https://preelock.vercel.app/downloads/Preelock-Windows-Setup.exe"
                 }
             }
         });
@@ -724,12 +802,13 @@ mod tests {
             "0.5.21",
             sample["version"].as_str().unwrap()
         ));
+        assert_eq!(sample["required"].as_bool(), Some(false));
         for target in ["darwin-aarch64", "darwin-x86_64", "windows-x86_64"] {
             assert!(sample["platforms"][target]["signature"].as_str().is_some());
             assert!(sample["platforms"][target]["url"]
                 .as_str()
                 .unwrap()
-                .starts_with("https://"));
+                .starts_with("https://preelock.vercel.app/downloads/"));
         }
     }
 }

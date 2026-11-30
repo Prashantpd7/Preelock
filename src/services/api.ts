@@ -161,6 +161,8 @@ export const api = {
       ? invoke<UpdateCheckResult>('check_for_update')
       : Promise.resolve<UpdateCheckResult>({
           available: false,
+          required: false,
+          check_failed: false,
           version: '',
           notes: '',
           pub_date: '',
@@ -181,6 +183,8 @@ export type UpdateInstallChannel = 'direct' | 'microsoft_store';
 
 export interface UpdateCheckResult {
   available: boolean;
+  required?: boolean;
+  check_failed?: boolean;
   version: string;
   notes: string;
   pub_date: string;

@@ -138,20 +138,36 @@ pub fn initialize(database: &Path) -> Result<bool, String> {
 }
 
 /// Update only the durable active-session summary (keeping current `boot`
-/// and clearing `orderly` only if not shutting down).
+/// and clearing `orderly` only if not shutting down or restarting for an update).
 pub fn write_session_checkpoint(
     path: &Path,
     boot: Option<String>,
     orderly: bool,
-    active_session: Option<SessionCheckpoint>,
+    mut active_session: Option<SessionCheckpoint>,
 ) -> Result<(), String> {
-    let corrupt_recovered = read_checkpoint(path).is_some_and(|c| c.corrupt_recovered);
+    let now = crate::clock::now();
+    let existing = read_checkpoint(path);
+    let corrupt_recovered = existing.as_ref().is_some_and(|c| c.corrupt_recovered);
+    let preserve_updater_restart = !orderly
+        && active_session.is_some()
+        && existing.as_ref().is_some_and(|c| {
+            c.orderly
+                && (now - c.updated_at_ms).abs() < 30_000
+                && c.active_session
+                    .as_ref()
+                    .is_some_and(|s| s.recovery_status == "updater_restart")
+        });
+    if preserve_updater_restart {
+        if let Some(session) = active_session.as_mut() {
+            session.recovery_status = "updater_restart".into();
+        }
+    }
     write(
         path,
         &Checkpoint {
             boot,
-            orderly,
-            updated_at_ms: crate::clock::now(),
+            orderly: orderly || preserve_updater_restart,
+            updated_at_ms: now,
             corrupt_recovered,
             active_session,
         },
