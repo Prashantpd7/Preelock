@@ -17,9 +17,9 @@ jobs:
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Install libsecret (required by msstore CLI)
+      - name: Install libsecret and keyring (required by msstore CLI)
         if: steps.check_secrets.outputs.configured == 'true'
-        run: sudo apt-get update && sudo apt-get install -y libsecret-1-0
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-0 gnome-keyring dbus-x11
       - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
         if: steps.check_secrets.outputs.configured == 'true'
       - name: Diagnose msstore reconfigure (verbose)
@@ -31,6 +31,9 @@ jobs:
           SELLER_ID: ${{ secrets.SELLER_ID }}
         run: |
           set +e
+          export $(dbus-launch --sh-syntax)
+          export $(echo 'preelock-keyring' | gnome-keyring-daemon --unlock)
+          export $(echo 'preelock-keyring' | gnome-keyring-daemon --start --components=gpg,pkcs11,secrets,ssh)
           msstore reconfigure --verbose \
             --tenantId "$AZURE_AD_TENANT_ID" \
             --sellerId "$SELLER_ID" \
