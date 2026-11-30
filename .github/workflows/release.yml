@@ -367,9 +367,9 @@ jobs:
           name: release-windows-x64
           path: store-msix
       - name: Install libsecret and keyring (required by msstore CLI)
-            if: steps.check_secrets.outputs.configured == 'true'
-                  run: sudo apt-get update && sudo apt-get install -y libsecret-1-0 gnome-keyring dbus-x11
-                  - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-0 gnome-keyring dbus-x11
+      - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
         if: steps.check_secrets.outputs.configured == 'true'
       - name: Configure and submit MSIX to Microsoft Store
         if: steps.check_secrets.outputs.configured == 'true'
