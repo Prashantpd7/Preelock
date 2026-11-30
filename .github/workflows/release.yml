@@ -366,7 +366,10 @@ jobs:
         with:
           name: release-windows-x64
           path: store-msix
-      - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+      - name: Install libsecret and keyring (required by msstore CLI)
+            if: steps.check_secrets.outputs.configured == 'true'
+                  run: sudo apt-get update && sudo apt-get install -y libsecret-1-0 gnome-keyring dbus-x11
+                  - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
         if: steps.check_secrets.outputs.configured == 'true'
       - name: Configure and submit MSIX to Microsoft Store
         if: steps.check_secrets.outputs.configured == 'true'
@@ -377,6 +380,9 @@ jobs:
           SELLER_ID: ${{ secrets.SELLER_ID }}
         run: |
           set -euo pipefail
+          eval "$(dbus-launch --sh-syntax)"
+          eval "$(echo 'preelock-keyring' | gnome-keyring-daemon --unlock)"
+          eval "$(echo 'preelock-keyring' | gnome-keyring-daemon --start --components=gpg,pkcs11,secrets,ssh)"
           msix="$(find store-msix -type f -name '*.msix' -print -quit)"
           test -n "$msix"
           msstore reconfigure \
