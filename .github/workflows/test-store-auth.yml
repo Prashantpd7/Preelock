@@ -17,6 +17,9 @@ jobs:
           else
             echo "configured=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Install libsecret (required by msstore CLI)
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-0
       - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
         if: steps.check_secrets.outputs.configured == 'true'
       - name: Diagnose msstore reconfigure (verbose)
