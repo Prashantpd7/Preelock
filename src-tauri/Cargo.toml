@@ -1,6 +1,6 @@
 [package]
 name = "preelock"
-version = "0.5.23"
+version = "0.5.24"
 description = "Local-first focus and productivity desktop application"
 authors = ["Preelock"]
 edition = "2021"

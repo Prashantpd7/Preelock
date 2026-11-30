@@ -1,12 +1,15 @@
-# Preelock 0.5.23 — Free public beta
+# Preelock 0.5.24
 
-Preelock 0.5.23 is a small release that proves the automatic Microsoft Store upload works. The app itself is unchanged from 0.5.22 — same features, same behaviour. The only change is in the release pipeline: the Store upload step now installs the system pieces the Store tool needs on its runner (libsecret and a keyring service), so it can save its login and publish the Store package by itself, with no manual upload.
+Preelock 0.5.24 improves the in-app updater: the update popup is simpler, the app reopens by itself after updating, and the update never disturbs a focus session or your blocks.
 
-- This is also the first live test of the in-app updater: installs on 0.5.22 will be offered this update automatically, and it is mandatory for direct installs.
-- Retains full support for Focus Sessions, tasks, analytics, screen time, allowances, schedules, and local-first privacy.
+- The update popup is now just a title, a short message, and one button — no release-notes box. The button says "Update and relaunch" everywhere, with no ring around it.
+- After the update installs, Preelock opens again by itself. It waits for the old app to close properly, and force-closes it only if it gets stuck.
+- If a focus session is running, the update popup waits. It appears the moment the session ends, and no update notification is sent during the session.
+- Your app locks and website blocks stay on after the update and relaunch. The update never unblocks anything — a block is removed only when you remove it yourself.
+- Note: the new popup and the automatic reopen first appear when updating to the next version. The update to 0.5.24 itself still uses the previous popup, because the popup that runs an update is always the one from the version you have installed.
 
 Existing database paths, backup format, browser pairing and Microsoft Store registration identity are retained. Database migration is additive and backward-compatible.
-The Store package is version 1.5.23.0, with the existing identity and publisher.
+The Store package is version 1.5.24.0, with the existing identity and publisher.
 It is supplied for owner upload and is not claimed to be Store-certified.
 
 Mac builds are ad-hoc signed, not notarized. Windows direct installers are unsigned.
