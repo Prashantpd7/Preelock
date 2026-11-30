@@ -301,11 +301,11 @@ jobs:
           } >> RELEASE_NOTES.md
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             gh release upload "v$VERSION" --clobber "${assets[@]}"
-            gh release edit "v$VERSION" --title "Preelock $VERSION — Free public beta" \
+            gh release edit "v$VERSION" --title "Preelock $VERSION" \
               --notes-file RELEASE_NOTES.md --draft=false --prerelease=false --latest
           else
             gh release create "v$VERSION" --target "$GITHUB_SHA" --draft \
-              --title "Preelock $VERSION — Free public beta" --notes-file RELEASE_NOTES.md \
+              --title "Preelock $VERSION" --notes-file RELEASE_NOTES.md \
               "${assets[@]}"
           fi
           mkdir downloaded
