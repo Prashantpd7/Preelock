@@ -46,7 +46,6 @@ export function UpdatePrompt({
   if (!open || !update) return null;
 
   const isStore = update.channel === 'microsoft_store';
-  const notes = update.notes.trim();
   const allowFailOpen = Boolean(installError);
   const lockModal = installing || (mandatory && !allowFailOpen);
 
@@ -63,12 +62,6 @@ export function UpdatePrompt({
             ? `Update required — Preelock version ${update.version} must be installed to continue`
             : `Update Preelock — version ${update.version} is available`}
         </p>
-
-        {notes && !confirmActiveSession && (
-          <div className="update-notes" aria-label="Release notes">
-            {notes}
-          </div>
-        )}
 
         {confirmActiveSession && !isStore && (
           <div className="update-session-warning" role="alert">
@@ -162,7 +155,7 @@ export function UpdatePrompt({
                     ? 'Updating…'
                     : installError
                       ? 'Retry update'
-                      : 'Update'}
+                      : 'Update and relaunch'}
               </button>
             </>
           )}

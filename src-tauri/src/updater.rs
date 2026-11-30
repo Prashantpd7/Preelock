@@ -19,6 +19,12 @@ pub const STORE_UPDATE_URL: &str = "ms-windows-store://pdp/?ProductId=9MSZQ1BG05
 pub const UPDATE_PROGRESS_EVENT: &str = "preelock-update-progress";
 /// Minimum interval between OS update notifications for the same or newer pending release.
 const NOTIFY_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
+/// Maximum 0.1s polls to wait for the old GUI process to exit before `kill -9` (30 seconds).
+#[cfg(any(target_os = "macos", test))]
+const MACOS_RELAUNCH_MAX_WAIT_POLLS: u32 = 300;
+/// Filename for the bounded macOS post-update relaunch diagnostic log in the app data directory.
+#[cfg(any(target_os = "macos", test))]
+pub const UPDATER_RESTART_LOG_FILE: &str = "preelock-updater-restart.log";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -322,7 +328,12 @@ fn emit_progress(app: &tauri::AppHandle, event: &str, downloaded: u64, total: Op
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+pub fn updater_restart_log_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join(UPDATER_RESTART_LOG_FILE)
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn macos_app_bundle_root(exe: &Path) -> Option<std::path::PathBuf> {
     let macos_dir = exe.parent()?;
     if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
@@ -340,50 +351,124 @@ fn macos_app_bundle_root(exe: &Path) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Builds the detached POSIX shell script that waits for the old GUI PID to exit,
+/// force-kills it only if still alive after 30s, relaunches the `.app` via `/usr/bin/open -a`
+/// (retrying once after 1s on failure, never using `-n`), and appends one bounded log line.
+#[cfg(any(target_os = "macos", test))]
+pub fn build_macos_relaunch_script(open_bin: &str, max_wait_polls: u32) -> String {
+    let quoted_open = shell_single_quote(open_bin);
+    format!(
+        r#"pid="$1"
+bundle="$2"
+log_file="$3"
+data_dir="$4"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt {max_wait_polls} ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+exited="graceful"
+if kill -0 "$pid" 2>/dev/null; then
+  kill -9 "$pid" 2>/dev/null || true
+  sleep 1
+  if kill -0 "$pid" 2>/dev/null; then
+    exited="alive"
+  else
+    exited="force_killed"
+  fi
+fi
+open_ok="false"
+err_msg=""
+if [ "$exited" = "alive" ]; then
+  err_msg="old_pid_still_alive_after_kill9"
+else
+  run_open() {{
+    if [ -n "$data_dir" ]; then
+      {quoted_open} --env "PREELOCK_DATA_DIR=$data_dir" -a "$bundle" 2>&1
+    else
+      {quoted_open} -a "$bundle" 2>&1
+    fi
+  }}
+  if out=$(run_open); then
+    open_ok="true"
+  else
+    rc=$?
+    sleep 1
+    if out2=$(run_open); then
+      open_ok="true"
+      err_msg="retry_succeeded_after_rc=${{rc}}: ${{out}}"
+    else
+      rc2=$?
+      open_ok="false"
+      err_msg="rc=${{rc}}(${{out}}); retry_rc=${{rc2}}(${{out2}})"
+    fi
+  fi
+fi
+if [ -n "$log_file" ]; then
+  err_clean=$(printf '%s' "$err_msg" | tr '\r\n"' '   ')
+  ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)
+  mkdir -p "$(dirname "$log_file")" 2>/dev/null || true
+  printf '%s pid=%s bundle="%s" exited=%s open=%s err="%s"\n' \
+    "$ts" "$pid" "$bundle" "$exited" "$open_ok" "$err_clean" >> "$log_file" 2>/dev/null || true
+  tmp_log="${{log_file}}.tmp.$$"
+  tail -n 100 "$log_file" > "$tmp_log" 2>/dev/null && mv -f "$tmp_log" "$log_file" 2>/dev/null || rm -f "$tmp_log" 2>/dev/null || true
+fi"#
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn relaunch_after_update(app: &tauri::AppHandle) {
+    use std::os::unix::process::CommandExt;
+
     prepare_for_update_restart(app);
     let pid = std::process::id();
+    let data_dir = data_dir_for_app(app);
+    let log_path = updater_restart_log_path(&data_dir);
+    let data_dir_env = std::env::var("PREELOCK_DATA_DIR")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default();
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bundle_root) = macos_app_bundle_root(&exe) {
-            // Wait for this GUI process to exit so LaunchServices coalesces
-            // cleanly via `/usr/bin/open -a` (never `-n`, preserving single identity).
-            let mut open_cmd = String::from("/usr/bin/open -a \"$2\"");
-            if let Ok(data_dir) = std::env::var("PREELOCK_DATA_DIR") {
-                if !data_dir.is_empty() {
-                    open_cmd = format!(
-                        "/usr/bin/open --env PREELOCK_DATA_DIR={} -a \"$2\"",
-                        shell_single_quote(&data_dir)
-                    );
-                }
-            }
-            let script = format!(
-                "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.05; i=$((i+1)); done; {open_cmd}"
-            );
-            let _ = std::process::Command::new("/bin/sh")
-                .arg("-c")
+            // Wait until this GUI process is confirmed dead before calling
+            // `/usr/bin/open -a` (never `-n`, preserving single LaunchServices identity).
+            let script =
+                build_macos_relaunch_script("/usr/bin/open", MACOS_RELAUNCH_MAX_WAIT_POLLS);
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c")
                 .arg(script)
                 .arg("_")
                 .arg(pid.to_string())
                 .arg(bundle_root)
+                .arg(log_path)
+                .arg(data_dir_env)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+                .stderr(std::process::Stdio::null());
+            // Detach into its own session so LaunchServices teardown of the
+            // exiting GUI process cannot kill the relaunch helper mid-wait.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let _ = cmd.spawn();
         } else {
             let _ = std::process::Command::new(exe)
                 .stdin(std::process::Stdio::null())
                 .spawn();
         }
     }
-    app.exit(0);
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(500));
         std::process::exit(0);
     });
+    app.exit(0);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -732,6 +817,81 @@ mod tests {
     }
 
     #[test]
+    fn configured_app_and_site_blocks_survive_updater_restart_and_safety_net() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        let (app_lock_id, site_lock_id) = {
+            let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+            engine
+                .execute(models::Action::CreateAppLock {
+                    title: "Block TextEdit".into(),
+                    kind: crate::allowances::TargetKind::App,
+                    target: "com.apple.TextEdit".into(),
+                    rule: crate::applocks::AppLockRuleInput::Timed { minutes: 30 },
+                })
+                .unwrap();
+            let snap = engine
+                .execute(models::Action::CreateAppLock {
+                    title: "Block YouTube".into(),
+                    kind: crate::allowances::TargetKind::Site,
+                    target: "youtube.com".into(),
+                    rule: crate::applocks::AppLockRuleInput::Timed { minutes: 30 },
+                })
+                .unwrap();
+            (snap.app_locks[0].id.clone(), snap.app_locks[1].id.clone())
+        };
+
+        // Preparing an updater restart with no active session does not fail or clear blocks.
+        assert!(!prepare_orderly_checkpoint_if_active(dir.path()).unwrap());
+        assert!(crate::has_enforced_system_blocks_in_store(dir.path()));
+
+        // Startup safety net after restart preserves standalone app and site blocks.
+        crate::startup_safety_net(dir.path());
+        assert!(crate::has_enforced_system_blocks_in_store(dir.path()));
+
+        // Re-opening the engine reloads both locks and keeps them actively enforced.
+        let engine = crate::engine::Engine::open(&db_path).unwrap();
+        let snap = engine.current();
+        assert_eq!(snap.app_locks.len(), 2);
+        assert!(snap
+            .app_locks
+            .iter()
+            .any(|l| l.id == app_lock_id && l.enabled));
+        assert!(snap
+            .app_locks
+            .iter()
+            .any(|l| l.id == site_lock_id && l.enabled));
+
+        let now = crate::clock::now();
+        let day_ms = crate::screen_time::local_day_start_ms(now);
+        assert!(crate::applocks::enforced_lock_for_app(
+            &snap.app_locks,
+            &snap.screen_time_usage,
+            day_ms,
+            now,
+            "com.apple.TextEdit",
+        )
+        .is_some());
+        assert!(crate::applocks::enforced_lock_for_site(
+            &snap.app_locks,
+            &snap.screen_time_usage,
+            day_ms,
+            now,
+            "youtube.com",
+        )
+        .is_some());
+        assert_eq!(
+            crate::applocks::locked_site_rules(
+                &snap.app_locks,
+                &snap.screen_time_usage,
+                day_ms,
+                now
+            ),
+            vec!["youtube.com".to_string()]
+        );
+    }
+
+    #[test]
     fn required_flag_and_fail_open_result_behave_safely() {
         assert!(!parse_required_flag(&serde_json::json!({})));
         assert!(!parse_required_flag(
@@ -810,5 +970,154 @@ mod tests {
                 .unwrap()
                 .starts_with("https://preelock.vercel.app/downloads/"));
         }
+    }
+
+    #[test]
+    fn macos_relaunch_script_enforces_wait_kill9_retry_single_instance_and_logging() {
+        let log_path = updater_restart_log_path(Path::new("/tmp/preelock-data"));
+        assert_eq!(
+            log_path,
+            Path::new("/tmp/preelock-data/preelock-updater-restart.log")
+        );
+        assert_eq!(
+            macos_app_bundle_root(Path::new(
+                "/Applications/Preelock.app/Contents/MacOS/preelock"
+            )),
+            Some(std::path::PathBuf::from("/Applications/Preelock.app"))
+        );
+        assert_eq!(
+            macos_app_bundle_root(Path::new("/usr/local/bin/preelock")),
+            None
+        );
+
+        let script = build_macos_relaunch_script("/usr/bin/open", MACOS_RELAUNCH_MAX_WAIT_POLLS);
+        assert!(script.contains("sleep 0.1"));
+        assert!(script.contains("300"));
+        assert!(script.contains("kill -9"));
+        assert!(script.contains("sleep 1"));
+        assert!(script.contains("'/usr/bin/open'"));
+        assert!(script.contains("PREELOCK_DATA_DIR"));
+        assert!(script.contains("tail -n 100"));
+        for open_line in script
+            .lines()
+            .filter(|line| line.contains("'/usr/bin/open'"))
+        {
+            assert!(!open_line.contains(" -n "));
+            assert!(!open_line.contains("\"-n\""));
+            assert!(open_line.contains("-a \"$bundle\""));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_relaunch_script_retries_open_and_caps_restart_log_at_100_lines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = updater_restart_log_path(dir.path());
+        let seed: String = (1..=105).map(|i| format!("old-line-{i}\n")).collect();
+        std::fs::write(&log_path, seed).unwrap();
+
+        let state_file = dir.path().join("open-attempts.txt");
+        let mock_open = dir.path().join("mock-open.sh");
+        let mock_body = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncount=$(wc -l < '{}')\nif [ \"$count\" -eq 1 ]; then\n  echo \"LaunchServices busy\" >&2\n  exit 1\nfi\nexit 0\n",
+            state_file.display(),
+            state_file.display()
+        );
+        std::fs::write(&mock_open, mock_body).unwrap();
+        std::fs::set_permissions(&mock_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 0.2")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        let script = build_macos_relaunch_script(mock_open.to_str().unwrap(), 50);
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(child_pid.to_string())
+            .arg("/Applications/Preelock.app")
+            .arg(&log_path)
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let attempts = std::fs::read_to_string(&state_file).unwrap();
+        let attempt_lines: Vec<&str> = attempts.lines().collect();
+        assert_eq!(attempt_lines.len(), 2);
+        assert!(attempt_lines[0].contains("PREELOCK_DATA_DIR="));
+        assert!(attempt_lines[0].contains("-a /Applications/Preelock.app"));
+
+        let log_content = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = log_content.lines().collect();
+        assert_eq!(lines.len(), 100);
+        assert_eq!(lines[0], "old-line-7");
+        let last = lines[99];
+        assert!(last.contains(&format!("pid={child_pid}")));
+        assert!(last.contains("bundle=\"/Applications/Preelock.app\""));
+        assert!(last.contains("exited=graceful"));
+        assert!(last.contains("open=true"));
+        assert!(last.contains("retry_succeeded_after_rc=1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_relaunch_script_force_kills_stuck_pid_before_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = updater_restart_log_path(dir.path());
+        let alive_marker = dir.path().join("pid-alive-at-open.txt");
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("trap '' TERM; sleep 30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        let mock_open = dir.path().join("mock-open.sh");
+        let mock_body = format!(
+            "#!/bin/sh\nif kill -0 {child_pid} 2>/dev/null; then echo alive > '{}'; else echo dead > '{}'; fi\nexit 0\n",
+            alive_marker.display(),
+            alive_marker.display()
+        );
+        std::fs::write(&mock_open, mock_body).unwrap();
+        std::fs::set_permissions(&mock_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = build_macos_relaunch_script(mock_open.to_str().unwrap(), 2);
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("_")
+            .arg(child_pid.to_string())
+            .arg("/Applications/Preelock.app")
+            .arg(&log_path)
+            .arg("")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(&alive_marker).unwrap().trim(),
+            "dead"
+        );
+
+        let log_content = std::fs::read_to_string(&log_path).unwrap();
+        let last = log_content.lines().last().unwrap();
+        assert!(last.contains(&format!("pid={child_pid}")));
+        assert!(last.contains("exited=force_killed"));
+        assert!(last.contains("open=true"));
     }
 }

@@ -18,13 +18,15 @@ export function isMandatoryUpdate(update: UpdateCheckResult | null): boolean {
   return update.channel === 'direct' || Boolean(update.required);
 }
 
-export function useUpdater() {
+export function useUpdater(hasActiveSession = false, snapshotReady = true) {
   const [pendingUpdate, setPendingUpdate] = useState<UpdateCheckResult | null>(
     null,
   );
-  const [popupOpen, setPopupOpen] = useState(false);
-  const [hasDismissedPopup, setHasDismissedPopup] = useState(false);
-  const [bypassedOnError, setBypassedOnError] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [dismissedOptionalVersion, setDismissedOptionalVersion] = useState<
+    string | null
+  >(null);
+  const [bypassedVersion, setBypassedVersion] = useState<string | null>(null);
   const [checkWarning, setCheckWarning] = useState('');
   const [downloadFailedWarning, setDownloadFailedWarning] = useState('');
   const [confirmActiveSession, setConfirmActiveSession] = useState(false);
@@ -32,12 +34,25 @@ export function useUpdater() {
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
   const [installError, setInstallError] = useState('');
 
-  const popupShownThisLaunch = useRef(false);
-  const bypassedVersionRef = useRef<string | null>(null);
   const lastNotifiedAt = useRef<number | null>(null);
   const checkInFlight = useRef(false);
+  const bypassedVersionRef = useRef<string | null>(null);
 
   const mandatory = isMandatoryUpdate(pendingUpdate);
+  const bypassedOnError = Boolean(
+    pendingUpdate && bypassedVersion === pendingUpdate.version,
+  );
+  const autoPopupOpen = Boolean(
+    snapshotReady &&
+    !hasActiveSession &&
+    pendingUpdate &&
+    (mandatory
+      ? bypassedVersion !== pendingUpdate.version
+      : dismissedOptionalVersion !== pendingUpdate.version),
+  );
+  const popupOpen = Boolean(pendingUpdate && (manualOpen || autoPopupOpen));
+  const effectiveConfirmActiveSession =
+    hasActiveSession && confirmActiveSession;
 
   const runCheck = useCallback(async () => {
     if (!desktop || checkInFlight.current) return;
@@ -53,10 +68,12 @@ export function useUpdater() {
       setCheckWarning('');
       if (!result?.available) {
         bypassedVersionRef.current = null;
-        setBypassedOnError(false);
+        setBypassedVersion(null);
+        setDismissedOptionalVersion(null);
+        setManualOpen(false);
+        setConfirmActiveSession(false);
         setDownloadFailedWarning('');
         setPendingUpdate(null);
-        setPopupOpen(false);
         return;
       }
       const normalized: UpdateCheckResult = {
@@ -68,28 +85,10 @@ export function useUpdater() {
         bypassedVersionRef.current !== normalized.version
       ) {
         bypassedVersionRef.current = null;
-        setBypassedOnError(false);
+        setBypassedVersion(null);
         setDownloadFailedWarning('');
       }
       setPendingUpdate(normalized);
-      const nextMandatory = isMandatoryUpdate(normalized);
-      if (nextMandatory) {
-        if (bypassedVersionRef.current !== normalized.version) {
-          setBypassedOnError(false);
-          setPopupOpen(true);
-        }
-      } else if (!popupShownThisLaunch.current) {
-        popupShownThisLaunch.current = true;
-        setPopupOpen(true);
-      }
-      const now = Date.now();
-      if (
-        lastNotifiedAt.current === null ||
-        now - lastNotifiedAt.current >= UPDATE_CHECK_INTERVAL_MS
-      ) {
-        lastNotifiedAt.current = now;
-        void api.notifyUpdateAvailable(normalized.version).catch(() => {});
-      }
     } catch {
       // Fail open with a non-blocking warning when offline or unreachable.
       setCheckWarning(
@@ -99,6 +98,18 @@ export function useUpdater() {
       checkInFlight.current = false;
     }
   }, []);
+
+  useEffect(() => {
+    if (!desktop || !autoPopupOpen || !pendingUpdate) return;
+    const now = Date.now();
+    if (
+      lastNotifiedAt.current === null ||
+      now - lastNotifiedAt.current >= UPDATE_CHECK_INTERVAL_MS
+    ) {
+      lastNotifiedAt.current = now;
+      void api.notifyUpdateAvailable(pendingUpdate.version).catch(() => {});
+    }
+  }, [autoPopupOpen, pendingUpdate]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -148,10 +159,9 @@ export function useUpdater() {
   const failOpenAfterDownloadError = useCallback(() => {
     if (installing || !installError || !pendingUpdate) return;
     bypassedVersionRef.current = pendingUpdate.version;
-    setBypassedOnError(true);
-    setPopupOpen(false);
+    setBypassedVersion(pendingUpdate.version);
+    setManualOpen(false);
     setConfirmActiveSession(false);
-    setHasDismissedPopup(true);
     setDownloadFailedWarning(
       `Update v${pendingUpdate.version} failed to download. Preelock opened anyway — retry from the sidebar when ready.`,
     );
@@ -165,18 +175,26 @@ export function useUpdater() {
       }
       return;
     }
-    setPopupOpen(false);
+    if (pendingUpdate) {
+      setDismissedOptionalVersion(pendingUpdate.version);
+    }
+    setManualOpen(false);
     setConfirmActiveSession(false);
     setInstallError('');
-    setHasDismissedPopup(true);
-  }, [failOpenAfterDownloadError, installError, installing, mandatory]);
+  }, [
+    failOpenAfterDownloadError,
+    installError,
+    installing,
+    mandatory,
+    pendingUpdate,
+  ]);
 
   const openFromButton = useCallback(() => {
     bypassedVersionRef.current = null;
-    setBypassedOnError(false);
+    setBypassedVersion(null);
     setConfirmActiveSession(false);
     setInstallError('');
-    setPopupOpen(true);
+    setManualOpen(true);
   }, []);
 
   const cancelActiveConfirm = useCallback(() => {
@@ -190,7 +208,7 @@ export function useUpdater() {
   }, []);
 
   const triggerUpdate = useCallback(
-    async (hasActiveSession: boolean) => {
+    async (activeSession: boolean) => {
       if (!pendingUpdate || installing) return;
       if (pendingUpdate.channel === 'microsoft_store') {
         setInstallError('');
@@ -203,7 +221,7 @@ export function useUpdater() {
         }
         return;
       }
-      if (hasActiveSession && !confirmActiveSession) {
+      if (activeSession && !effectiveConfirmActiveSession) {
         setConfirmActiveSession(true);
         return;
       }
@@ -217,7 +235,7 @@ export function useUpdater() {
         setInstallError(error instanceof Error ? error.message : String(error));
       }
     },
-    [confirmActiveSession, installing, pendingUpdate],
+    [effectiveConfirmActiveSession, installing, pendingUpdate],
   );
 
   return {
@@ -227,10 +245,11 @@ export function useUpdater() {
     popupOpen,
     isAppBlocked: Boolean(popupOpen && mandatory && !bypassedOnError),
     showSidebarButton: Boolean(
-      pendingUpdate && (hasDismissedPopup || bypassedOnError),
+      pendingUpdate &&
+      (bypassedOnError || dismissedOptionalVersion === pendingUpdate.version),
     ),
     warningMessage: downloadFailedWarning || checkWarning,
-    confirmActiveSession,
+    confirmActiveSession: effectiveConfirmActiveSession,
     installing,
     progress,
     installError,

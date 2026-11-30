@@ -163,7 +163,13 @@ describe('In-app auto-update', () => {
       ),
     ).toBeInTheDocument();
     expect(
-      within(dialog).getByRole('button', { name: 'Update' }),
+      within(dialog).queryByLabelText('Release notes'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText('Bug fixes and performance improvements.'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(dialog).getByRole('button', { name: 'Update and relaunch' }),
     ).toBeInTheDocument();
     expect(
       within(dialog).queryByRole('button', { name: 'Later' }),
@@ -186,7 +192,9 @@ describe('In-app auto-update', () => {
     expect(mocked.notifyUpdateAvailable).toHaveBeenCalledWith('0.5.22');
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Update and relaunch' }),
+      );
     });
     expect(mocked.installAndRelaunchUpdate).toHaveBeenCalledTimes(1);
   });
@@ -218,7 +226,9 @@ describe('In-app auto-update', () => {
     ).not.toBeInTheDocument();
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Update and relaunch' }),
+      );
     });
 
     expect(screen.getByText('Download timed out')).toBeInTheDocument();
@@ -239,7 +249,37 @@ describe('In-app auto-update', () => {
     ).toBeInTheDocument();
   });
 
-  it('warns before restarting when a focus session is active', async () => {
+  it('warns before restarting when manually opened during an active focus session', async () => {
+    mocked.checkForUpdate.mockResolvedValue({
+      available: true,
+      required: true,
+      check_failed: false,
+      version: '0.5.22',
+      notes: '',
+      pub_date: '',
+      channel: 'direct',
+      store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+    });
+    mocked.installAndRelaunchUpdate
+      .mockRejectedValueOnce(new Error('Network glitch'))
+      .mockResolvedValueOnce(undefined);
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+
+    // Bypass after download error so the sidebar button stays available.
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Update and relaunch' }),
+      );
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue for now' }));
+
+    // Now start an active focus session and reopen via the sidebar button.
     const activeSnapshot = {
       ...structuredClone(emptySnapshot),
       sessions: [
@@ -259,32 +299,23 @@ describe('In-app auto-update', () => {
       ],
     };
     mocked.snapshot.mockResolvedValue(activeSnapshot);
-    useAppStore.setState({ data: activeSnapshot });
-    mocked.checkForUpdate.mockResolvedValue({
-      available: true,
-      required: true,
-      check_failed: false,
-      version: '0.5.22',
-      notes: '',
-      pub_date: '',
-      channel: 'direct',
-      store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+    await act(async () => {
+      useAppStore.setState({ data: activeSnapshot });
     });
 
-    render(
-      <MemoryRouter initialEntries={['/']}>
-        <AppLayout />
-      </MemoryRouter>,
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Update Preelock v0.5.22' }),
     );
-    await flushMicrotasks();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Update and relaunch' }),
+    );
     expect(
       screen.getByText(
         'You have an active session. Updating will restart Preelock — your session and blocks will resume after restart.',
       ),
     ).toBeInTheDocument();
-    expect(mocked.installAndRelaunchUpdate).not.toHaveBeenCalled();
+    expect(mocked.installAndRelaunchUpdate).toHaveBeenCalledTimes(1);
 
     // Cancelling confirmation returns to the mandatory dialog without dismissing it.
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
@@ -292,13 +323,15 @@ describe('In-app auto-update', () => {
       screen.queryByRole('button', { name: 'Later' }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Update and relaunch' }),
+    );
     await act(async () => {
       fireEvent.click(
         screen.getByRole('button', { name: 'Update and relaunch' }),
       );
     });
-    expect(mocked.installAndRelaunchUpdate).toHaveBeenCalledTimes(1);
+    expect(mocked.installAndRelaunchUpdate).toHaveBeenCalledTimes(2);
   });
 
   it('keeps optional Store update non-blocking when required is false and enforces mandatory Store update once required flips to true', async () => {
@@ -309,7 +342,7 @@ describe('In-app auto-update', () => {
         required: false,
         check_failed: false,
         version: '0.5.22',
-        notes: '',
+        notes: 'Store release notes should stay hidden',
         pub_date: '2026-11-29T12:00:00Z',
         channel: 'microsoft_store',
         store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
@@ -319,7 +352,7 @@ describe('In-app auto-update', () => {
         required: true,
         check_failed: false,
         version: '0.5.22',
-        notes: '',
+        notes: 'Store release notes should stay hidden',
         pub_date: '2026-11-29T12:00:00Z',
         channel: 'microsoft_store',
         store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
@@ -340,6 +373,12 @@ describe('In-app auto-update', () => {
     // Optional while required=false: Later is available and main app is not blocked.
     expect(
       screen.getByText('Update Preelock — version 0.5.22 is available'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Store release notes should stay hidden'),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Update in Microsoft Store' }),
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Later' })).toBeInTheDocument();
     expect(container.querySelector('.main-shell')).not.toHaveAttribute('inert');
@@ -374,5 +413,222 @@ describe('In-app auto-update', () => {
     });
     expect(mocked.openStoreUpdate).toHaveBeenCalledTimes(1);
     expect(mocked.installAndRelaunchUpdate).not.toHaveBeenCalled();
+  });
+
+  it('defers popup and OS notification while a session is running, paused, or preparing and shows immediately when it ends', async () => {
+    for (const activeStatus of ['running', 'paused', 'preparing'] as const) {
+      for (const endReason of ['completed', 'ended', 'removed'] as const) {
+        vi.clearAllMocks();
+        const sessionObj = {
+          id: `session-${activeStatus}-${endReason}`,
+          title: 'Deep work',
+          duration_minutes: 25,
+          remaining_ms: 1_200_000,
+          focused_ms: 300_000,
+          allow_pause: true,
+          status: activeStatus,
+          started_at: Date.now() - 300_000,
+          ended_at: null,
+          deadline_ms: null,
+          focus: defaultFocus,
+        };
+        const activeSnapshot = {
+          ...structuredClone(emptySnapshot),
+          sessions: [sessionObj],
+        };
+        mocked.snapshot.mockResolvedValue(activeSnapshot);
+        useAppStore.setState({ data: activeSnapshot, loading: false });
+        mocked.checkForUpdate.mockResolvedValue({
+          available: true,
+          required: true,
+          check_failed: false,
+          version: '0.5.23',
+          notes: '',
+          pub_date: '2026-11-30T10:00:00Z',
+          channel: 'direct',
+          store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+        });
+
+        const { unmount } = render(
+          <MemoryRouter initialEntries={['/']}>
+            <AppLayout />
+          </MemoryRouter>,
+        );
+        await flushMicrotasks();
+
+        // Held back while session is active: no popup, no OS notification.
+        expect(
+          screen.queryByText(/Update required — Preelock version/),
+        ).not.toBeInTheDocument();
+        expect(
+          screen.queryByRole('button', { name: 'Update and relaunch' }),
+        ).not.toBeInTheDocument();
+        expect(mocked.notifyUpdateAvailable).not.toHaveBeenCalled();
+
+        // Session ends (finishes, ended early, or cancelled/removed): popup + notice appear immediately.
+        const endedSnapshot = {
+          ...structuredClone(emptySnapshot),
+          sessions:
+            endReason === 'removed'
+              ? []
+              : [
+                  {
+                    ...sessionObj,
+                    status: endReason,
+                    ended_at: Date.now(),
+                  },
+                ],
+        };
+        mocked.snapshot.mockResolvedValue(endedSnapshot);
+        await act(async () => {
+          useAppStore.setState({ data: endedSnapshot });
+        });
+
+        expect(
+          screen.getByText(
+            'Update required — Preelock version 0.5.23 must be installed to continue',
+          ),
+        ).toBeInTheDocument();
+        expect(
+          screen.getByRole('button', { name: 'Update and relaunch' }),
+        ).toBeInTheDocument();
+        expect(mocked.notifyUpdateAvailable).toHaveBeenCalledTimes(1);
+        expect(mocked.notifyUpdateAvailable).toHaveBeenCalledWith('0.5.23');
+
+        unmount();
+      }
+    }
+  });
+
+  it('does not delay the update popup when only normal app or website blocks are active', async () => {
+    const blockedSnapshot = {
+      ...structuredClone(emptySnapshot),
+      app_locks: [
+        {
+          id: 'lock-1',
+          title: 'Block YouTube',
+          kind: 'site' as const,
+          target: 'youtube.com',
+          rule: { type: 'timed' as const, ends_at_ms: Date.now() + 600_000 },
+          enabled: true,
+          created_at: Date.now() - 60_000,
+        },
+        {
+          id: 'lock-2',
+          title: 'Block TextEdit',
+          kind: 'app' as const,
+          target: 'com.apple.TextEdit',
+          rule: { type: 'daily_limit' as const, limit_ms: 0 },
+          enabled: true,
+          created_at: Date.now() - 60_000,
+        },
+      ],
+    };
+    mocked.snapshot.mockResolvedValue(blockedSnapshot);
+    useAppStore.setState({ data: blockedSnapshot, loading: false });
+    mocked.checkForUpdate.mockResolvedValue({
+      available: true,
+      required: true,
+      check_failed: false,
+      version: '0.5.23',
+      notes: '',
+      pub_date: '2026-11-30T10:00:00Z',
+      channel: 'direct',
+      store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+
+    expect(
+      screen.getByText(
+        'Update required — Preelock version 0.5.23 must be installed to continue',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Update and relaunch' }),
+    ).toBeInTheDocument();
+    expect(mocked.notifyUpdateAvailable).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-show a popup dismissed before a session started when that session ends', async () => {
+    mocked.checkForUpdate.mockResolvedValue({
+      available: true,
+      required: false,
+      check_failed: false,
+      version: '0.5.23',
+      notes: '',
+      pub_date: '2026-11-30T10:00:00Z',
+      channel: 'microsoft_store',
+      store_url: 'ms-windows-store://pdp/?ProductId=9MSZQ1BG05P6',
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+    await flushMicrotasks();
+
+    // User clicks Later before any session starts.
+    fireEvent.click(screen.getByRole('button', { name: 'Later' }));
+    expect(
+      screen.queryByText(/Update Preelock — version/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Update Preelock v0.5.23' }),
+    ).toBeInTheDocument();
+
+    // Start a focus session, then end it.
+    const runningSnapshot = {
+      ...structuredClone(emptySnapshot),
+      sessions: [
+        {
+          id: 'session-later-1',
+          title: 'Deep work',
+          duration_minutes: 25,
+          remaining_ms: 1_500_000,
+          focused_ms: 0,
+          allow_pause: true,
+          status: 'running' as const,
+          started_at: Date.now(),
+          ended_at: null,
+          deadline_ms: null,
+          focus: defaultFocus,
+        },
+      ],
+    };
+    mocked.snapshot.mockResolvedValue(runningSnapshot);
+    await act(async () => {
+      useAppStore.setState({ data: runningSnapshot });
+    });
+
+    const completedSnapshot = {
+      ...structuredClone(emptySnapshot),
+      sessions: [
+        {
+          ...runningSnapshot.sessions[0],
+          status: 'completed' as const,
+          ended_at: Date.now(),
+        },
+      ],
+    };
+    mocked.snapshot.mockResolvedValue(completedSnapshot);
+    await act(async () => {
+      useAppStore.setState({ data: completedSnapshot });
+    });
+
+    // Stays dismissed; sidebar button remains the way back.
+    expect(
+      screen.queryByText(/Update Preelock — version/),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Update Preelock v0.5.23' }),
+    ).toBeInTheDocument();
+    expect(mocked.notifyUpdateAvailable).toHaveBeenCalledTimes(1);
   });
 });

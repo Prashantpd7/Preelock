@@ -58,7 +58,7 @@ export function AppLayout() {
   const isPaused = useAppStore((s) => Boolean(s.data?.preferences?.paused));
   const sessions = useAppStore((s) => s.data.sessions);
   const hasActiveSession = !isPaused && Boolean(liveSession(sessions));
-  const updater = useUpdater();
+  const updater = useUpdater(hasActiveSession, !loading);
 
   const handleRestartEngine = async () => {
     setRestartingEngine(true);
