@@ -1,0 +1,38 @@
+name: Test Store auth (diagnostic)
+on:
+  workflow_dispatch:
+jobs:
+  test-store-auth:
+    runs-on: ubuntu-24.04
+    steps:
+      - id: check_secrets
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          if [ -n "${AZURE_AD_TENANT_ID:-}" ] && [ -n "${AZURE_AD_APPLICATION_CLIENT_ID:-}" ] && [ -n "${AZURE_AD_APPLICATION_SECRET:-}" ] && [ -n "${SELLER_ID:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        if: steps.check_secrets.outputs.configured == 'true'
+      - name: Diagnose msstore reconfigure (verbose)
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          set +e
+          msstore reconfigure --verbose \
+            --tenantId "$AZURE_AD_TENANT_ID" \
+            --sellerId "$SELLER_ID" \
+            --clientId "$AZURE_AD_APPLICATION_CLIENT_ID" \
+            --clientSecret "$AZURE_AD_APPLICATION_SECRET"
+          echo "reconfigure exit code: $?"
+          msstore info --verbose || true
+          msstore apps list --verbose || true
