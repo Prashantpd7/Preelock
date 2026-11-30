@@ -31,9 +31,10 @@ jobs:
           SELLER_ID: ${{ secrets.SELLER_ID }}
         run: |
           set +e
-          export $(dbus-launch --sh-syntax)
-          export $(echo 'preelock-keyring' | gnome-keyring-daemon --unlock)
-          export $(echo 'preelock-keyring' | gnome-keyring-daemon --start --components=gpg,pkcs11,secrets,ssh)
+          eval "$(dbus-launch --sh-syntax)"
+          echo "dbus address: ${DBUS_SESSION_BUS_ADDRESS:-EMPTY}"
+          eval "$(echo 'preelock-keyring' | gnome-keyring-daemon --unlock)"
+          eval "$(echo 'preelock-keyring' | gnome-keyring-daemon --start --components=gpg,pkcs11,secrets,ssh)"
           msstore reconfigure --verbose \
             --tenantId "$AZURE_AD_TENANT_ID" \
             --sellerId "$SELLER_ID" \
