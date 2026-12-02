@@ -1,24 +1,40 @@
-# Preelock 0.5.24
+# Preelock 0.5.25
 
-Preelock 0.5.24 improves the in-app updater: the update popup is simpler, the app reopens by itself after updating, and the update never disturbs a focus session or your blocks.
+This update improves session reliability, browser controls, and the way you set
+up blocking and strict sessions.
 
-- The update popup is now just a title, a short message, and one button — no release-notes box. The button says "Update and relaunch" everywhere, with no ring around it.
-- After the update installs, Preelock opens again by itself. It waits for the old app to close properly, and force-closes it only if it gets stuck.
-- If a focus session is running, the update popup waits. It appears the moment the session ends, and no update notification is sent during the session.
-- Your app locks and website blocks stay on after the update and relaunch. The update never unblocks anything — a block is removed only when you remove it yourself.
-- Note: the new popup and the automatic reopen first appear when updating to the next version. The update to 0.5.24 itself still uses the previous popup, because the popup that runs an update is always the one from the version you have installed.
+## Reliability and protection
 
-Existing database paths, backup format, browser pairing and Microsoft Store registration identity are retained. Database migration is additive and backward-compatible.
-The Store package is version 1.5.24.0, with the existing identity and publisher.
-It is supplied for owner upload and is not claimed to be Store-certified.
+- Fixed cases where the blocking engine could stop responding or leave a session
+  stuck. Related blocking rules and status synchronization have also been
+  corrected.
+- Scheduled sessions now start at the scheduled time even if the browser
+  extension is disconnected. The session banner offers a way to connect the
+  extension when needed.
+- Improved recovery after force-quitting Preelock. On macOS, the app is reopened
+  only when the engine is healthy; Windows now has force-quit recovery too.
+- Hardened the production app with JavaScript obfuscation and integrity checks
+  at launch, before sessions start or blocks are applied, and periodically
+  while the app is running.
 
-Mac builds are ad-hoc signed, not notarized. Windows direct installers are unsigned.
-Windows camera presence monitoring remains unavailable. See the
-[installation guide](https://github.com/Prashantpd7/Preelock/blob/main/docs/INSTALLATION.md)
-and [compatibility audit](https://github.com/Prashantpd7/Preelock/blob/main/docs/REBRANDING.md).
+## Browser extension
 
-Release publication requires automated tests, Mac bundle and DMG checks, Windows
-NSIS install/start/uninstall checks, MSIX structural checks and uploaded checksums.
-Real-device permission, browser pairing, Gatekeeper/SmartScreen and Store upgrade
-and certification tests require separate verification. Historical releases remain
-available under their original asset names.
+- Website Controls now follow the extension's main toggle. Hide Shorts no longer
+  flickers, and fixes reduce repeated page checks and extension messages while
+  keeping popup settings in sync.
+- Added Block Custom Websites and reordered the Website Controls for easier
+  access.
+- Fixed unwanted automatic YouTube tab reloads.
+
+## Sessions and blocking
+
+- Sessions can require apps and browsers to be selected before they start.
+- Strict blocks now show a three-second countdown before the Block button can be
+  used. Cancel and close remain available immediately.
+- Starting a strict session now shows a three-second warning countdown. Cancel
+  or close during the countdown stops the session from starting.
+- The Apps and Websites blocking area now separates timed blocks from daily
+  limits, shows a count for each group, and warns when an item was already added.
+- Adult strict blocks now offer 14-day and 21-day durations.
+- Updated the Screen Time layout by removing the extra “App lock” heading and
+  adding space between the Apps and Websites and App Lock cards.
