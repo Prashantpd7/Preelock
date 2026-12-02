@@ -1966,7 +1966,7 @@ fn verify_session_blocks_impl(expected: &[String]) -> Result<(), String> {
     let mut missing: Vec<String> = expected.to_vec();
     for attempt in 0..2u8 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
         let hosts = std::fs::read_to_string(hosts_path).unwrap_or_default();
         missing = expected
