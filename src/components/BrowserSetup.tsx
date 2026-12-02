@@ -236,7 +236,9 @@ export function BrowserSetup({
     setup?.connected_browsers?.length ?? 0,
   );
 
-  const strictLive = hasLiveStrictSession(useAppStore((s) => s.data));
+  const data = useAppStore((s) => s.data);
+  const guards = useAppStore((s) => s.securityGuards);
+  const strictLive = guards ? guards.strict_live : hasLiveStrictSession(data);
   const rawInstalledBrowsers = getInstalledSupportedBrowsers(setup);
   const installedBrowsers = singleBrowserId
     ? (() => {

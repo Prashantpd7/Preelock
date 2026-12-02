@@ -261,6 +261,7 @@ mod tests {
             preparing_error: None,
             preparing_had_connected_browser: false,
             extension_bypassed: false,
+            had_connected_extension: false,
         }
     }
 
@@ -273,6 +274,7 @@ mod tests {
             rule,
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: 1_000,
         }
     }
@@ -303,6 +305,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: 0,
         }];
         assert_eq!(

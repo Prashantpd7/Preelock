@@ -11,6 +11,7 @@ import {
   stuckPreparingControls,
 } from '../services/activeSession';
 import { useFocusSetup } from '../hooks/useFocusSetup';
+import { isSafariId } from '../services/browserSupport';
 import { ActiveSessionDetailsModal } from './ActiveSessionDetailsModal';
 import { BrowserSetup } from './BrowserSetup';
 import { Modal } from './SettingsControls';
@@ -25,6 +26,7 @@ import { Modal } from './SettingsControls';
  *  disconnected extension must never nag the user mid-session. */
 export function ActiveSessionBanner() {
   const { sessions, browser } = useAppStore((s) => s.data);
+  const guards = useAppStore((s) => s.securityGuards);
   const execute = useAppStore((s) => s.execute);
   const cancelErroredSession = useAppStore((s) => s.cancelErroredSession);
   const isEngineDown = useAppStore((s) => s.isEngineDown);
@@ -34,6 +36,8 @@ export function ActiveSessionBanner() {
   const session = liveSession(sessions);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [ytConnectModalOpen, setYtConnectModalOpen] = useState(false);
+  const [extensionConnectModalOpen, setExtensionConnectModalOpen] =
+    useState(false);
   const { setup, refresh } = useFocusSetup(session?.focus?.browser_app);
   // Step 14 grace: a running session with a future
   // grace_until_ms has not started enforcing yet. The clock
@@ -48,6 +52,9 @@ export function ActiveSessionBanner() {
   if (!session && detailsOpen) setDetailsOpen(false);
   if (ytConnectModalOpen && (!session || browser?.connected)) {
     setYtConnectModalOpen(false);
+  }
+  if (extensionConnectModalOpen && (!session || browser?.connected)) {
+    setExtensionConnectModalOpen(false);
   }
   // The clock ticks from an effect, never from render (purity
   // rule): an immediate timeout syncs it the moment grace starts
@@ -121,22 +128,43 @@ export function ActiveSessionBanner() {
   // (Locks are enforced by the backend: pausing or stopping a locked
   // session without proofs fails there, exactly as the SessionCard
   // head buttons behave. The details popup stays read-only.)
-  const committed = session.focus?.mode !== 'standard';
-  const frozen = !!session.focus?.frozen?.enabled;
-  const stuckControls = stuckPreparingControls(session, browser, {
-    isEngineDown,
-  });
-  const canPause =
-    session.status === 'running' &&
-    session.allow_pause &&
-    !committed &&
-    !frozen;
-  const canResume = session.status === 'paused';
-  const canEnd =
-    isLiveSessionStatus(session.status) &&
-    !committed &&
-    !frozen &&
-    !stuckControls.showCancelSession;
+  const rustControls =
+    guards?.session_controls &&
+    guards.session_controls.session_id === session.id
+      ? guards.session_controls
+      : null;
+  const committed = rustControls
+    ? rustControls.committed
+    : session.focus?.mode !== 'standard';
+  const frozen = rustControls
+    ? rustControls.frozen
+    : !!session.focus?.frozen?.enabled;
+  const stuckControls = rustControls
+    ? {
+        stuck: rustControls.stuck,
+        showContinueWithoutExtension:
+          rustControls.show_continue_without_extension,
+        showCancelSession: rustControls.show_cancel_session,
+        problemText: rustControls.problem_text,
+      }
+    : stuckPreparingControls(session, browser, {
+        isEngineDown,
+      });
+  const canPause = rustControls
+    ? rustControls.can_pause
+    : session.status === 'running' &&
+      session.allow_pause &&
+      !committed &&
+      !frozen;
+  const canResume = rustControls
+    ? rustControls.can_resume
+    : session.status === 'paused';
+  const canEnd = rustControls
+    ? rustControls.can_end
+    : isLiveSessionStatus(session.status) &&
+      !committed &&
+      !frozen &&
+      !stuckControls.showCancelSession;
   // YouTube blocking option was selected during session creation
   const usesYouTubeBlocking = hasYouTubeRules(session.focus);
   // Show "Connect browser to use YouTube" only when YouTube blocking
@@ -147,6 +175,22 @@ export function ActiveSessionBanner() {
     !session.extension_bypassed &&
     !inGrace &&
     usesYouTubeBlocking &&
+    !browser?.connected;
+  // For scheduled and one-shot sessions created with a connected browser
+  // extension (and without YouTube rules), show "Connect extension" if the
+  // extension disconnected before or during the session.
+  const isAutoStarted =
+    session.kind === 'scheduled' ||
+    session.kind === 'one_shot' ||
+    !!session.schedule_id;
+  const showExtensionReconnect =
+    session.status === 'running' &&
+    !session.extension_bypassed &&
+    !inGrace &&
+    isAutoStarted &&
+    session.had_connected_extension === true &&
+    !usesYouTubeBlocking &&
+    !isSafariId(session.focus?.browser_app) &&
     !browser?.connected;
   const cameraBlocking =
     !!session.focus?.camera &&
@@ -288,6 +332,18 @@ export function ActiveSessionBanner() {
                 Connect browser to use YouTube
               </button>
             )}
+            {showExtensionReconnect && (
+              <button
+                type="button"
+                className="button secondary active-session-yt-connect-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExtensionConnectModalOpen(true);
+                }}
+              >
+                Connect extension
+              </button>
+            )}
             {(canPause ||
               canResume ||
               canEnd ||
@@ -396,6 +452,22 @@ export function ActiveSessionBanner() {
               browserId={session.focus?.browser_app}
               singleBrowserId={session.focus?.browser_app}
               onBack={() => setYtConnectModalOpen(false)}
+            />
+          </div>
+        </Modal>
+      )}
+      {extensionConnectModalOpen && (
+        <Modal
+          title="Connect extension"
+          onClose={() => setExtensionConnectModalOpen(false)}
+        >
+          <div className="dialog-stack">
+            <BrowserSetup
+              setup={setup}
+              refresh={refresh}
+              browserId={session.focus?.browser_app}
+              singleBrowserId={session.focus?.browser_app}
+              onBack={() => setExtensionConnectModalOpen(false)}
             />
           </div>
         </Modal>

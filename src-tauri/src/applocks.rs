@@ -77,7 +77,25 @@ pub struct AppLock {
     pub enabled: bool,
     #[serde(default)]
     pub strict: bool,
+    /// Strict-block expiry (epoch ms). None means no expiry, which
+    /// is how timed strict blocks still behave. A daily-limit lock
+    /// made strict for 7/14/21/28 days stores the chosen end here;
+    /// after it passes the block stays but strict can be set again.
+    #[serde(default)]
+    pub strict_until_ms: Option<i64>,
     pub created_at: i64,
+}
+
+/// True while a lock's Strict block is live. Locks without an
+/// expiry (timed strict blocks) stay strict; dated daily-limit
+/// strict blocks stop being strict at `strict_until_ms` while the
+/// underlying daily-limit block keeps enforcing.
+pub fn strict_active(lock: &AppLock, now_ms: i64) -> bool {
+    lock.strict
+        && lock
+            .strict_until_ms
+            .map(|until| now_ms < until)
+            .unwrap_or(true)
 }
 
 /// Frontend input for `CreateAppLock`: whole minutes, so the
@@ -363,6 +381,7 @@ mod tests {
                 rule,
                 enabled: true,
                 strict: false,
+                strict_until_ms: None,
                 created_at: now,
             },
             now,
@@ -429,6 +448,7 @@ mod tests {
                 },
                 enabled: true,
                 strict: false,
+                strict_until_ms: None,
                 created_at: now - 60_000,
             },
             now - 2000,
@@ -468,6 +488,24 @@ mod tests {
         // At the end instant: pruned, like any timed lock.
         assert!(prune_expired(&mut locks, now + 60_000));
         assert!(locks.is_empty());
+    }
+
+    #[test]
+    fn strict_active_expires_without_removing_the_daily_block() {
+        let now = 1_800_000_000_000;
+        let day = 1_799_990_400_000;
+        let mut lock = daily_lock("youtube.com", 30, now);
+        assert!(!strict_active(&lock, now));
+        lock.strict = true;
+        assert!(strict_active(&lock, now));
+        lock.strict_until_ms = Some(now + 7 * 86_400_000);
+        assert!(strict_active(&lock, now));
+        assert!(strict_active(&lock, now + 7 * 86_400_000 - 1));
+        // Strict is over at the chosen instant, but the daily limit
+        // is still enforced: only the strict toggle reopens.
+        assert!(!strict_active(&lock, now + 7 * 86_400_000));
+        let over = vec![bucket(day, "site", "youtube.com", 30 * 60_000)];
+        assert!(is_enforced(&lock, &over, day, now + 7 * 86_400_000));
     }
 
     #[test]
@@ -604,6 +642,7 @@ mod tests {
             rule,
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: now,
         };
         let timed = || LockRule::Timed {
@@ -712,6 +751,7 @@ mod tests {
             },
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: now - 10 * 60_000,
         };
         let buckets: Vec<ScreenTimeBucket> = vec![];

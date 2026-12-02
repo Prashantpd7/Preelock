@@ -693,6 +693,146 @@ describe('ActiveSessionBanner', () => {
       }),
     ).not.toBeInTheDocument();
   });
+
+  it('shows only Connect extension button (and no error) for scheduled/one-shot Case B when extension disconnected before start', async () => {
+    const user = userEvent.setup();
+    setData({
+      sessions: [
+        makeSession(
+          {
+            kind: 'scheduled',
+            schedule_id: 'sched-1',
+            allow_pause: false,
+            had_connected_extension: true,
+          },
+          {
+            mode: 'strict',
+            domains: ['instagram.com'],
+            browser_app: 'com.google.chrome',
+          },
+        ),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    renderBanner();
+
+    const connectExtBtn = screen.getByRole('button', {
+      name: 'Connect extension',
+    });
+    expect(connectExtBtn).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Connect browser to use YouTube' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Cancel session' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Extension acknowledgement not received/),
+    ).not.toBeInTheDocument();
+
+    // Clicking Connect extension opens the modal and auto-closes on reconnect
+    await user.click(connectExtBtn);
+    expect(
+      screen.getByRole('heading', { name: 'Connect extension' }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      useAppStore.setState((s) => ({
+        data: {
+          ...s.data,
+          browser: { ...baseSetup.browser, connected: true },
+        },
+      }));
+    });
+
+    expect(
+      screen.queryByRole('heading', { name: 'Connect extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Connect extension' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows Connect extension for one-shot Case B and hides it when extension was not connected at creation', () => {
+    setData({
+      sessions: [
+        makeSession(
+          {
+            kind: 'one_shot',
+            had_connected_extension: true,
+          },
+          {
+            mode: 'strict',
+            domains: ['instagram.com'],
+            browser_app: 'com.google.chrome',
+          },
+        ),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    const { unmount } = renderBanner();
+    expect(
+      screen.getByRole('button', { name: 'Connect extension' }),
+    ).toBeInTheDocument();
+    unmount();
+
+    setData({
+      sessions: [
+        makeSession(
+          {
+            kind: 'one_shot',
+            had_connected_extension: false,
+          },
+          {
+            mode: 'strict',
+            domains: ['instagram.com'],
+            browser_app: 'com.google.chrome',
+          },
+        ),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    renderBanner();
+    expect(
+      screen.queryByRole('button', { name: 'Connect extension' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows only Connect browser to use YouTube (no error or escape buttons) for one-shot Case A when extension disconnected', () => {
+    setData({
+      sessions: [
+        makeSession(
+          {
+            kind: 'one_shot',
+            had_connected_extension: true,
+          },
+          {
+            mode: 'strict',
+            domains: ['instagram.com'],
+            youtube_block_entertainment: true,
+            browser_app: 'com.google.chrome',
+          },
+        ),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    renderBanner();
+    expect(
+      screen.getByRole('button', { name: 'Connect browser to use YouTube' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Connect extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Cancel session' }),
+    ).not.toBeInTheDocument();
+  });
 });
 
 describe('ActiveSessionBanner pause/stop controls', () => {

@@ -27,6 +27,7 @@ import {
 import { Modal } from '../components/SettingsControls';
 import { isSafariId } from '../services/browserSupport';
 import { SessionConfirmDialog } from '../components/SessionConfirmDialog';
+import { StrictSessionStartDialog } from '../components/StrictSessionStartDialog';
 import { InstallHelperModal } from '../components/InstallHelperModal';
 import { ScheduleConfirmDialog } from '../components/ScheduleConfirmDialog';
 import type { ScheduleCreateFields } from '../components/ScheduleConfirmDialog';
@@ -157,6 +158,7 @@ export function Sessions() {
     setMaxStep(0);
     setCreating(false);
     setConfirmOpen(false);
+    setStrictConfirmPending(null);
     setYtConnectModalOpen(false);
     setPreSessionConnectModalOpen(false);
     setConnectReturnTarget(null);
@@ -303,6 +305,12 @@ export function Sessions() {
   const [maxStep, setMaxStep] = useState(0);
   const [creating, setCreating] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [strictConfirmPending, setStrictConfirmPending] = useState<
+    | { kind: 'start' }
+    | { kind: 'schedule'; fields: ScheduleCreateFields }
+    | { kind: 'oneshot'; fields: { title: string; fire_at_ms: number } }
+    | null
+  >(null);
   const [installHelperModalOpen, setInstallHelperModalOpen] = useState(false);
   const [preSessionConnectModalOpen, setPreSessionConnectModalOpen] =
     useState(false);
@@ -1598,8 +1606,37 @@ export function Sessions() {
               ? () => openPreSessionConnect('session')
               : undefined
           }
-          onStart={() => void confirmStartSession()}
+          onStart={() => {
+            if (strict) {
+              setConfirmOpen(false);
+              setStrictConfirmPending({ kind: 'start' });
+              return;
+            }
+            void confirmStartSession();
+          }}
           onCancel={() => setConfirmOpen(false)}
+        />
+      )}
+      {strictConfirmPending && (
+        <StrictSessionStartDialog
+          actionLabel={
+            strictConfirmPending.kind === 'start'
+              ? 'Start session'
+              : 'Schedule session'
+          }
+          busy={busy}
+          onConfirm={() => {
+            const pending = strictConfirmPending;
+            setStrictConfirmPending(null);
+            if (pending.kind === 'start') {
+              void confirmStartSession();
+            } else if (pending.kind === 'schedule') {
+              void confirmCreateSchedule(pending.fields);
+            } else {
+              void confirmCreateOneShot(pending.fields);
+            }
+          }}
+          onCancel={() => setStrictConfirmPending(null)}
         />
       )}
       {ytConnectModalOpen && (
@@ -1672,7 +1709,14 @@ export function Sessions() {
               ? () => openPreSessionConnect('schedule')
               : undefined
           }
-          onCreate={(fields) => void confirmCreateSchedule(fields)}
+          onCreate={(fields) => {
+            if (strict) {
+              setScheduleConfirmOpen(false);
+              setStrictConfirmPending({ kind: 'schedule', fields });
+              return;
+            }
+            void confirmCreateSchedule(fields);
+          }}
           onCancel={() => setScheduleConfirmOpen(false)}
         />
       )}
@@ -1697,7 +1741,14 @@ export function Sessions() {
               ? () => openPreSessionConnect('oneshot')
               : undefined
           }
-          onCreate={(fields) => void confirmCreateOneShot(fields)}
+          onCreate={(fields) => {
+            if (strict) {
+              setOneShotConfirmOpen(false);
+              setStrictConfirmPending({ kind: 'oneshot', fields });
+              return;
+            }
+            void confirmCreateOneShot(fields);
+          }}
           onCancel={() => setOneShotConfirmOpen(false)}
         />
       )}

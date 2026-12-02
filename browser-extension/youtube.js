@@ -390,7 +390,12 @@
     policy,
     browsingClosed,
   ) {
-    if (!controls || !controls.home || !controls.home.redirectToSubscriptions)
+    if (
+      !controls ||
+      !controls.enabled ||
+      !controls.home ||
+      !controls.home.redirectToSubscriptions
+    )
       return null;
     if (policy && policy.mode === 'offline') return null;
     if (policy && policy.youtube_allow_watch_later && browsingClosed)
@@ -1070,7 +1075,12 @@
   }
 
   function enforceDisableAutoplay() {
-    if (!currentControls || !currentControls.player.disableAutoplay) return;
+    if (
+      !currentControls ||
+      !currentControls.enabled ||
+      !currentControls.player.disableAutoplay
+    )
+      return;
     if (!isWatchPage()) return;
     syncBridgeAutoplay(true);
     try {
@@ -1142,7 +1152,11 @@
 
   function applyDynamicDomControls() {
     // 1. Search page Shorts chip
-    if (currentControls && currentControls.recommendations.hideShorts) {
+    if (
+      currentControls &&
+      currentControls.enabled &&
+      currentControls.recommendations.hideShorts
+    ) {
       try {
         if (location.pathname === '/results') {
           var chips = document.querySelectorAll(
@@ -1152,6 +1166,11 @@
             var text = String(chips[i].textContent || '').trim();
             if (text === 'Shorts') {
               markAttr(chips[i], 'data-preelock-hidden', 'shorts');
+            } else if (
+              chips[i].getAttribute &&
+              chips[i].getAttribute('data-preelock-hidden') === 'shorts'
+            ) {
+              chips[i].removeAttribute('data-preelock-hidden');
             }
           }
         }
@@ -1162,10 +1181,14 @@
 
     // 2. Explore and Subscriptions sections in left sidebar guide
     var hideExplore = Boolean(
-      currentControls && currentControls.navigation.hideExploreAndTrending,
+      currentControls &&
+      currentControls.enabled &&
+      currentControls.navigation.hideExploreAndTrending,
     );
     var hideSubs = Boolean(
-      currentControls && currentControls.navigation.hideSubscriptions,
+      currentControls &&
+      currentControls.enabled &&
+      currentControls.navigation.hideSubscriptions,
     );
     if (hideExplore || hideSubs) {
       try {
@@ -1230,22 +1253,48 @@
     if (!hideSubs) clearAttrMarks('data-preelock-hidden', 'subscriptions');
 
     // 3. Mixes badge detection for newer lockups
-    if (currentControls && currentControls.recommendations.hideMixes) {
+    if (
+      currentControls &&
+      currentControls.enabled &&
+      currentControls.recommendations.hideMixes
+    ) {
       try {
         var cards = document.querySelectorAll(
           'yt-lockup-view-model, ytd-rich-item-renderer, ytd-compact-video-renderer',
         );
         for (var k = 0; k < cards.length; k++) {
-          var badge =
-            cards[k].querySelector &&
-            cards[k].querySelector('badge-shape, .badge-style-type-simple');
-          var badgeText = badge
-            ? String(badge.textContent || '')
+          var isMix = false;
+          var badges = cards[k].querySelectorAll
+            ? cards[k].querySelectorAll('badge-shape, .badge-style-type-simple')
+            : [];
+          if (badges && badges.length) {
+            for (var b = 0; b < badges.length; b++) {
+              var bText = String(badges[b].textContent || '')
                 .trim()
-                .toLowerCase()
-            : '';
-          if (badgeText === 'mix') {
+                .toLowerCase();
+              if (bText === 'mix') {
+                isMix = true;
+                break;
+              }
+            }
+          } else if (cards[k].querySelector) {
+            var badge = cards[k].querySelector(
+              'badge-shape, .badge-style-type-simple',
+            );
+            var badgeText = badge
+              ? String(badge.textContent || '')
+                  .trim()
+                  .toLowerCase()
+              : '';
+            if (badgeText === 'mix') isMix = true;
+          }
+          if (isMix) {
             markAttr(cards[k], 'data-preelock-hidden', 'mix');
+          } else if (
+            cards[k].getAttribute &&
+            cards[k].getAttribute('data-preelock-hidden') === 'mix'
+          ) {
+            cards[k].removeAttribute('data-preelock-hidden');
           }
         }
       } catch (e) {}
@@ -1767,6 +1816,7 @@
       if (
         isShortsPath(url.pathname) &&
         currentControls &&
+        currentControls.enabled &&
         currentControls.recommendations.hideShorts
       ) {
         showShortsCover();
@@ -2031,7 +2081,7 @@
       var href = location.href;
       var onVideo =
         isVideoPage(location.pathname) || isShortsPath(location.pathname);
-      if (!onVideo) {
+      if (!onVideo || (!currentPolicy && !pendingCheck)) {
         if (href !== lastUrl || pendingCheck) {
           void evaluate();
         } else {
@@ -2197,6 +2247,7 @@
         isChannelRestrictedPolicy(currentPolicy, currentBrowsingClosed)) ||
       guardActive ||
       (currentControls &&
+        currentControls.enabled &&
         currentControls.recommendations.hideShorts &&
         isShortsPath(location.pathname))
     ) {
@@ -2260,21 +2311,34 @@
     });
   });
 
+  function isPreelockOwnNode(node) {
+    return Boolean(
+      node &&
+      node.id &&
+      (node.id === GUARD_ID ||
+        node.id === SHORTS_COVER_ID ||
+        (controlsApi && node.id === controlsApi.CONTROLS_STYLE_ID) ||
+        node.id === STYLE_ID),
+    );
+  }
+
+  function onlyPreelockNodeChanges(list) {
+    if (!list || !list.length) return true;
+    for (var i = 0; i < list.length; i++) {
+      if (!isPreelockOwnNode(list[i])) return false;
+    }
+    return true;
+  }
+
   function attachBodyObserver() {
     if (typeof MutationObserver === 'undefined') return;
     if (document.body) {
       new MutationObserver(function (mutations) {
         var relevant = false;
         for (var i = 0; i < mutations.length; i++) {
-          var target = mutations[i].target;
-          if (
-            target &&
-            target.id &&
-            (target.id === GUARD_ID ||
-              target.id === SHORTS_COVER_ID ||
-              (controlsApi && target.id === controlsApi.CONTROLS_STYLE_ID) ||
-              target.id === STYLE_ID)
-          ) {
+          var m = mutations[i];
+          var target = m.target;
+          if (isPreelockOwnNode(target)) {
             continue;
           }
           if (
@@ -2283,6 +2347,13 @@
             (target.hasAttribute('data-preelock-hidden') ||
               target.hasAttribute('data-preelock-blocked-card') ||
               target.hasAttribute('data-preelock-route'))
+          ) {
+            continue;
+          }
+          if (
+            m.type === 'childList' &&
+            onlyPreelockNodeChanges(m.addedNodes) &&
+            onlyPreelockNodeChanges(m.removedNodes)
           ) {
             continue;
           }
@@ -2348,7 +2419,11 @@
       applyControlsStyles();
       applyDynamicDomControls();
       if (isWatchPage()) {
-        syncBridgeAutoplay(currentControls.player.disableAutoplay);
+        syncBridgeAutoplay(
+          Boolean(
+            currentControls.enabled && currentControls.player.disableAutoplay,
+          ),
+        );
       }
       void evaluate();
     });
@@ -2361,7 +2436,11 @@
         applyControlsStyles();
         applyDynamicDomControls();
         if (isWatchPage()) {
-          syncBridgeAutoplay(currentControls.player.disableAutoplay);
+          syncBridgeAutoplay(
+            Boolean(
+              currentControls.enabled && currentControls.player.disableAutoplay,
+            ),
+          );
         }
         void evaluate();
       });

@@ -87,12 +87,16 @@ export function Modal({
   className?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const el = ref.current;
     if (el?.showModal) {
       el.showModal();
     } else {
       el?.setAttribute('open', '');
+    }
+    if (el && document.activeElement === closeRef.current) {
+      el.focus({ preventScroll: true });
     }
     return () => {
       if (el?.close) {
@@ -105,6 +109,7 @@ export function Modal({
   return (
     <dialog
       ref={ref}
+      tabIndex={-1}
       className={className ? `settings-dialog ${className}` : 'settings-dialog'}
       aria-label={title}
       onCancel={(e) => {
@@ -124,6 +129,7 @@ export function Modal({
         <h2>{title}</h2>
         {!hideClose && onClose && (
           <button
+            ref={closeRef}
             type="button"
             className="icon-button"
             aria-label="Close dialog"

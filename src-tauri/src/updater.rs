@@ -37,6 +37,7 @@ pub enum InstallChannel {
 pub struct UpdateCheckResult {
     pub available: bool,
     pub required: bool,
+    pub mandatory: bool,
     pub check_failed: bool,
     pub version: String,
     pub notes: String,
@@ -50,6 +51,7 @@ impl UpdateCheckResult {
         Self {
             available: false,
             required: false,
+            mandatory: false,
             check_failed: false,
             version: String::new(),
             notes: String::new(),
@@ -506,9 +508,11 @@ pub async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateCheckResult
         return Ok(UpdateCheckResult::none(channel));
     }
     let required = parse_required_flag(&update.raw_json);
+    let mandatory = matches!(channel, InstallChannel::Direct) || required;
     let result = UpdateCheckResult {
         available: true,
         required,
+        mandatory,
         check_failed: false,
         version: update.version.clone(),
         notes: update.body.clone().unwrap_or_default(),
@@ -907,6 +911,7 @@ mod tests {
         let failed = UpdateCheckResult::failed(InstallChannel::Direct);
         assert!(!failed.available);
         assert!(!failed.required);
+        assert!(!failed.mandatory);
         assert!(failed.check_failed);
     }
 

@@ -769,7 +769,10 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     const env = loadIntegrated({
       href: 'https://www.youtube.com/',
       now: 1000,
-      youtubeControls: { home: { redirectToSubscriptions: true } },
+      youtubeControls: {
+        enabled: true,
+        home: { redirectToSubscriptions: true },
+      },
       onMessage: (m) => {
         if (m.type === 'youtube_policy') return { policy, browsingClosed };
         if (m.type === 'youtube_page_check') return { blocked: false };
@@ -842,7 +845,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     };
     const env = loadIntegrated({
       href: 'https://www.youtube.com/shorts/shortVid123',
-      youtubeControls: { recommendations: { hideShorts: true } },
+      youtubeControls: { enabled: true, recommendations: { hideShorts: true } },
       queryAll: (selector) => (selector === 'video' ? [video] : []),
       onMessage: (m) =>
         m.type === 'youtube_policy'
@@ -888,7 +891,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
 
     const env = loadIntegrated({
       href: 'https://www.youtube.com/watch?v=allow12345',
-      youtubeControls: { player: { disableAutoplay: true } },
+      youtubeControls: { enabled: true, player: { disableAutoplay: true } },
       query: (selector) => {
         if (selector === '.ytp-autonav-toggle-button') return autonavBtn;
         if (selector === '.ytp-autonav-endscreen-upnext-cancel-button')
@@ -960,7 +963,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     };
     loadIntegrated({
       href: 'https://www.youtube.com/watch?v=watch12345',
-      youtubeControls: { player: { disableAutoplay: true } },
+      youtubeControls: { enabled: true, player: { disableAutoplay: true } },
       query: (selector) => {
         if (
           selector ===
@@ -1033,6 +1036,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     const env = loadIntegrated({
       href: 'https://www.youtube.com/results?search_query=music',
       youtubeControls: {
+        enabled: true,
         navigation: { hideExploreAndTrending: true },
         recommendations: { hideShorts: true, hideMixes: true },
       },
@@ -1152,6 +1156,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     const env = loadIntegrated({
       href: 'https://www.youtube.com/feed/subscriptions',
       youtubeControls: {
+        enabled: true,
         navigation: { hideSubscriptions: true },
       },
       queryAll: (selector) => {
@@ -1229,6 +1234,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     const env = loadIntegrated({
       href: 'https://www.youtube.com/',
       youtubeControls: {
+        enabled: true,
         home: { redirectToSubscriptions: true },
         navigation: { hideSubscriptions: true },
       },
@@ -1271,6 +1277,149 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     await settle();
     expect(subsSection.getAttribute('data-preelock-hidden')).toBe(null);
     expect(primarySection.getAttribute('data-preelock-hidden')).toBe(null);
+  });
+
+  it('never executes any sub-option (Redirect, Shorts playback guard, Autoplay bridge, CSS, or DOM markers) while main YouTube Control toggle is OFF', async () => {
+    // 1. Home page: enabled=false + redirectToSubscriptions=true + hideHomeFeed=true -> no redirect, no CSS
+    const homeEnv = loadIntegrated({
+      href: 'https://www.youtube.com/',
+      now: 1000,
+      youtubeControls: {
+        enabled: false,
+        home: { redirectToSubscriptions: true, hideHomeFeed: true },
+        other: { hideTopHeader: true },
+      },
+      onMessage: (m) => {
+        if (m.type === 'youtube_policy')
+          return { policy: null, browsingClosed: false };
+        return { ok: true };
+      },
+    });
+    await settle();
+    expect(homeEnv.replaced).toEqual([]);
+    expect(homeEnv.elements['preelock-yt-controls-style']).toBeUndefined();
+
+    // 2. Shorts page: enabled=false + hideShorts=true -> no Shorts cover, no pause/mute in handleMediaAttempt
+    const shortsVideo = {
+      tagName: 'VIDEO',
+      muted: false,
+      paused: false,
+      pause: () => {
+        shortsVideo.paused = true;
+      },
+    };
+    const shortsEnv = loadIntegrated({
+      href: 'https://www.youtube.com/shorts/shortVid123',
+      youtubeControls: {
+        enabled: false,
+        recommendations: { hideShorts: true },
+      },
+      queryAll: (selector) => (selector === 'video' ? [shortsVideo] : []),
+      onMessage: () => ({ policy: null, browsingClosed: false }),
+    });
+    await settle();
+    shortsEnv.fireDocument('play', { target: shortsVideo });
+    shortsEnv.fireDocument('playing', { target: shortsVideo });
+    shortsEnv.fireDocument('loadedmetadata', { target: shortsVideo });
+    expect(shortsEnv.elements['preelock-shorts-cover']).toBeUndefined();
+    expect(shortsVideo.paused).toBe(false);
+    expect(shortsVideo.muted).toBe(false);
+
+    // 3. Watch page: enabled=false + disableAutoplay=true -> never sends set-autoplay: true to page-bridge
+    let autonavClicks = 0;
+    const autonavBtn = {
+      getAttribute: (k) => (k === 'aria-checked' ? 'true' : null),
+      click: () => {
+        autonavClicks++;
+      },
+    };
+    const watchEnv = loadIntegrated({
+      href: 'https://www.youtube.com/watch?v=watch12345',
+      youtubeControls: {
+        enabled: false,
+        player: { disableAutoplay: true },
+      },
+      query: (selector) =>
+        selector === '.ytp-autonav-toggle-button' ? autonavBtn : undefined,
+      onMessage: () => ({ policy: null, browsingClosed: false }),
+    });
+    await settle();
+    expect(autonavClicks).toBe(0);
+    expect(
+      watchEnv.postedMessages.some(
+        (p) =>
+          p.msg && p.msg.type === 'set-autoplay' && p.msg.disabled === true,
+      ),
+    ).toBe(false);
+
+    // Turning disableAutoplay off/on via storage while enabled stays false still never sends disabled: true
+    watchEnv.fireStorageChange({
+      enabled: false,
+      player: { disableAutoplay: true },
+    });
+    await settle();
+    expect(
+      watchEnv.postedMessages.some(
+        (p) =>
+          p.msg && p.msg.type === 'set-autoplay' && p.msg.disabled === true,
+      ),
+    ).toBe(false);
+  });
+
+  it('unmarks recycled Mix cards and Search Shorts chips when their content changes', async () => {
+    const attrsFor = () => {
+      const m = new Map();
+      return {
+        getAttribute: (k) => (m.has(k) ? m.get(k) : null),
+        setAttribute: (k, v) => m.set(k, String(v)),
+        removeAttribute: (k) => m.delete(k),
+      };
+    };
+    const chip = { ...attrsFor(), textContent: 'Shorts' };
+    let cardBadgeText = 'Mix';
+    const card = {
+      ...attrsFor(),
+      querySelectorAll: () => [
+        {
+          get textContent() {
+            return cardBadgeText;
+          },
+        },
+      ],
+    };
+
+    const env = loadIntegrated({
+      href: 'https://www.youtube.com/results?search_query=test',
+      youtubeControls: {
+        enabled: true,
+        recommendations: { hideShorts: true, hideMixes: true },
+      },
+      queryAll: (selector) => {
+        if (selector === 'yt-chip-cloud-chip-renderer, chip-shape')
+          return [chip];
+        if (
+          selector ===
+          'yt-lockup-view-model, ytd-rich-item-renderer, ytd-compact-video-renderer'
+        )
+          return [card];
+        return [];
+      },
+      onMessage: () => ({ policy: null, browsingClosed: false }),
+    });
+    await settle();
+    expect(chip.getAttribute('data-preelock-hidden')).toBe('shorts');
+    expect(card.getAttribute('data-preelock-hidden')).toBe('mix');
+
+    // Simulate YouTube recycling the same DOM nodes for a non-Shorts chip and regular video card
+    chip.textContent = 'Videos';
+    cardBadgeText = '10:15';
+    env.fireStorageChange({
+      enabled: true,
+      recommendations: { hideShorts: true, hideMixes: true },
+    });
+    await settle();
+    expect(chip.getAttribute('data-preelock-hidden')).toBe(null);
+    expect(card.getAttribute('data-preelock-hidden')).toBe(null);
   });
 
   it('ignores stale page-bridge messages, stops on yt-navigate-start, resolves via oEmbed, and fails closed on channel timeout', async () => {

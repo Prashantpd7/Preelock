@@ -1,7 +1,7 @@
 [[permission]]
 identifier = "read-state"
 description = "Read local application state."
-commands.allow = ["snapshot", "block_attempts"]
+commands.allow = ["snapshot", "security_guards", "integrity_status", "block_attempts"]
 
 [[permission]]
 identifier = "change-state"

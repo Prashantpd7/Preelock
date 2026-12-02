@@ -1387,6 +1387,13 @@ impl Engine {
             .map(|b| b.status_for(browser_id))
             .unwrap_or_else(|| self.bridge_unavailable())
     }
+    /// True when the focus config names a non-Safari browser whose extension is
+    /// currently connected to the bridge.
+    fn browser_connected_for_focus(&self, focus: &FocusConfig) -> bool {
+        !focus.browser_app.is_empty()
+            && !crate::focus::safari(&focus.browser_app)
+            && self.browser_status_for(&focus.browser_app).connected
+    }
     /// True when every browser this session's website rules cover is
     /// properly paired: connected, no bridge error, and the extension
     /// reports living in that browser. Mirrors the browser loop of
@@ -2870,11 +2877,59 @@ impl Engine {
             Some(Action::StartSession { id } | Action::ResumeSession { id }) => Some(id.clone()),
             _ => None,
         };
+        let schedule_or_oneshot_edit = match &action {
+            Some(Action::CreateSchedule { .. }) => Some((true, None)),
+            Some(Action::UpdateSchedule { id, .. }) => {
+                let prev = next
+                    .schedules
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .map(|s| (s.focus.browser_app.clone(), s.had_connected_extension));
+                Some((true, Some((id.clone(), prev))))
+            }
+            Some(Action::CreateOneShot { .. }) => Some((false, None)),
+            _ => None,
+        };
         // `start` moves into the sample-anchor block below; the save site
         // still needs to know this commit starts/resumes a session.
         let starting = start.is_some();
         if let Some(action) = action {
             sessions::apply(&mut next, action, now)?;
+        }
+        if let Some((is_schedule, update_info)) = schedule_or_oneshot_edit {
+            if is_schedule {
+                match update_info {
+                    None => {
+                        if let Some(schedule) = next.schedules.last_mut() {
+                            schedule.had_connected_extension =
+                                self.browser_connected_for_focus(&schedule.focus);
+                        }
+                    }
+                    Some((id, prev)) => {
+                        if let Some(schedule) = next.schedules.iter_mut().find(|s| s.id == id) {
+                            let connected_now = self.browser_connected_for_focus(&schedule.focus);
+                            let same_browser = prev.as_ref().is_some_and(|(old_browser, _)| {
+                                !schedule.focus.browser_app.is_empty()
+                                    && crate::browser::same_browser(
+                                        old_browser,
+                                        &schedule.focus.browser_app,
+                                    )
+                            });
+                            let had_before = prev.is_some_and(|(_, had)| had);
+                            schedule.had_connected_extension =
+                                if schedule.focus.browser_app.is_empty()
+                                    || crate::focus::safari(&schedule.focus.browser_app)
+                                {
+                                    false
+                                } else {
+                                    connected_now || (same_browser && had_before)
+                                };
+                        }
+                    }
+                }
+            } else if let Some(shot) = next.one_shots.last_mut() {
+                shot.had_connected_extension = self.browser_connected_for_focus(&shot.focus);
+            }
         }
         if next.preferences.paused {
             self.stop_camera();
@@ -3422,6 +3477,7 @@ impl Engine {
                     preparing_error: None,
                     preparing_had_connected_browser: false,
                     extension_bypassed: false,
+                    had_connected_extension: schedule.had_connected_extension,
                 };
                 session.report.event(
                     now,
@@ -3592,6 +3648,7 @@ impl Engine {
                 preparing_error: None,
                 preparing_had_connected_browser: false,
                 extension_bypassed: false,
+                had_connected_extension: shot.had_connected_extension,
             };
             session.report.event(
                 now,
@@ -7470,6 +7527,7 @@ mod tests {
             },
             enabled: true,
             strict: true,
+            strict_until_ms: None,
             created_at: now_ms,
         };
         assert_eq!(
@@ -7576,6 +7634,7 @@ mod tests {
             focus: FocusConfig::default(),
             fire_at_ms,
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: 0,
         }
     }
@@ -7615,6 +7674,7 @@ mod tests {
             preparing_error: None,
             preparing_had_connected_browser: false,
             extension_bypassed: false,
+            had_connected_extension: false,
         }
     }
 
@@ -7718,6 +7778,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: now,
         }
     }
@@ -7986,6 +8047,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: now,
         };
         if camera {
@@ -8337,6 +8399,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
         };
         engine.data.schedules.push(schedule);
         let mut session = running_session("sched-session");
@@ -8827,6 +8890,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: now,
         });
         engine.db.save(&engine.data).unwrap();
@@ -9159,6 +9223,7 @@ mod tests {
             },
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: now,
         });
 
@@ -9654,6 +9719,7 @@ mod tests {
             },
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: now,
         });
         let (title, body) = engine.blocked_site_notification_text("www.instagram.com", now);
@@ -9671,6 +9737,7 @@ mod tests {
             rule: crate::applocks::LockRule::DailyLimit { limit_ms: 60_000 },
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: now,
         });
         let day_ms = crate::screen_time::local_day_start_ms(now);
@@ -9717,6 +9784,7 @@ mod tests {
             },
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: now,
         });
 
@@ -9960,6 +10028,7 @@ mod tests {
             },
             enabled: true,
             strict: false,
+            strict_until_ms: None,
             created_at: now,
         });
         assert!(engine.is_domain_blocked_for_native_redirect("duckduckgo.com", now));
@@ -10365,5 +10434,228 @@ mod tests {
         // Engine failure disables supervision.
         engine.failed = Some("Tick failure".into());
         assert!(!engine.has_healthy_active());
+    }
+
+    #[test]
+    fn scheduled_and_one_shot_sessions_start_on_time_when_extension_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open(&dir.path().join("auto-ext.sqlite")).unwrap();
+        engine.bridge = Some(Bridge::test_bridge(dir.path()));
+        engine
+            .bridge
+            .as_ref()
+            .unwrap()
+            .acknowledge(TEST_CLIENT, TEST_BROWSER, "");
+
+        let now = clock::now();
+        let (weekday, minutes) = crate::schedules::local_weekday_and_minutes(now);
+        let start = minutes;
+        let end = (minutes + 60) % 1440;
+        let end = if end == start { (end + 1) % 1440 } else { end };
+
+        // Case B: scheduled session created with extension connected and NO YouTube rules.
+        engine
+            .execute(Action::CreateSchedule {
+                title: "Case B Schedule".into(),
+                days: vec![weekday],
+                start_time: format!("{:02}:{:02}", start / 60, start % 60),
+                end_time: format!("{:02}:{:02}", end / 60, end % 60),
+                focus: FocusConfig {
+                    browser_app: "com.google.Chrome".into(),
+                    domains: vec!["reddit.com".into()],
+                    ..Default::default()
+                },
+                enabled: true,
+                lock_changes: false,
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        assert!(engine.data.schedules[0].had_connected_extension);
+
+        // Case A: one-shot created with extension connected AND YouTube rules.
+        engine
+            .execute(Action::CreateOneShot {
+                title: "Case A OneShot".into(),
+                minutes: 25,
+                allow_pause: true,
+                focus: FocusConfig {
+                    browser_app: "com.google.Chrome".into(),
+                    youtube_block_entertainment: true,
+                    ..Default::default()
+                },
+                fire_at_ms: now + 60_000,
+            })
+            .unwrap();
+        assert!(engine.data.one_shots[0].had_connected_extension);
+
+        // Disconnect extension before start time.
+        engine.bridge = Some(Bridge::test_bridge(&dir.path().join("disconnected")));
+        assert!(!engine.browser_status_for("com.google.Chrome").connected);
+
+        // Scheduled session starts directly Running at start time with no error.
+        assert!(engine.evaluate_schedules(now).unwrap());
+        assert_eq!(engine.data.sessions.len(), 1);
+        let sched_session = &engine.data.sessions[0];
+        assert_eq!(sched_session.status, Status::Running);
+        assert!(sched_session.started_at.is_some());
+        assert!(sched_session.preparing_error.is_none());
+        assert!(sched_session.preparing_since_ms.is_none());
+        assert!(sched_session.had_connected_extension);
+        assert!(!sched_session.focus.has_youtube_rules());
+
+        // Clear the scheduled session so the one-shot can fire at its start time.
+        engine.data.sessions.clear();
+        engine.data.schedules[0].enabled = false;
+
+        // One-shot session starts directly Running at fire_at_ms with no error.
+        assert!(engine.evaluate_one_shots(now + 60_000, false).unwrap());
+        assert_eq!(engine.data.sessions.len(), 1);
+        let one_shot_session = &engine.data.sessions[0];
+        assert_eq!(one_shot_session.status, Status::Running);
+        assert!(one_shot_session.started_at.is_some());
+        assert!(one_shot_session.preparing_error.is_none());
+        assert!(one_shot_session.preparing_since_ms.is_none());
+        assert!(one_shot_session.had_connected_extension);
+        assert!(one_shot_session.focus.has_youtube_rules());
+
+        // Creating a one-shot while the extension is disconnected leaves had_connected_extension false.
+        engine
+            .execute(Action::CreateOneShot {
+                title: "Disconnected OneShot".into(),
+                minutes: 25,
+                allow_pause: true,
+                focus: FocusConfig {
+                    browser_app: "com.google.Chrome".into(),
+                    domains: vec!["reddit.com".into()],
+                    ..Default::default()
+                },
+                fire_at_ms: now + 120_000,
+            })
+            .unwrap();
+        assert!(!engine.data.one_shots[0].had_connected_extension);
+    }
+
+    #[test]
+    fn live_http_bridge_connect_disconnect_auto_start_cases() {
+        use std::io::{Read, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut engine = Engine::open(&dir.path().join("live-auto.sqlite")).unwrap();
+        engine.bridge = Some(Bridge::start_at_retries(dir.path(), port, 1, 5).unwrap());
+        let token = engine.pairing_token();
+
+        let post_sync = |disconnect: bool| {
+            let body = serde_json::json!({
+                "client": TEST_CLIENT,
+                "browser": "com.brave.browser",
+                "applied_id": "",
+                "disconnect": disconnect,
+            })
+            .to_string();
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            write!(
+                stream,
+                "POST /sync HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        };
+
+        // 1. Connect extension via real HTTP /sync, create Case A one-shot, disconnect via real HTTP /sync,
+        // wait until fire_at_ms arrives, and tick() to start it on time.
+        post_sync(false);
+        assert!(engine.browser_status_for("com.brave.browser").connected);
+        let fire_at = clock::now() + 300;
+        engine
+            .execute(Action::CreateOneShot {
+                title: "Live Case A".into(),
+                minutes: 25,
+                allow_pause: true,
+                focus: FocusConfig {
+                    browser_app: "com.brave.browser".into(),
+                    youtube_block_entertainment: true,
+                    ..Default::default()
+                },
+                fire_at_ms: fire_at,
+            })
+            .unwrap();
+        post_sync(true);
+        assert!(!engine.browser_status_for("com.brave.browser").connected);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        engine.tick().unwrap();
+        let snap_a = engine.snapshot().unwrap();
+        assert_eq!(snap_a.sessions.len(), 1);
+        assert_eq!(snap_a.sessions[0].status, Status::Running);
+        assert!(snap_a.sessions[0].preparing_error.is_none());
+        assert!(snap_a.sessions[0].had_connected_extension);
+        assert!(snap_a.sessions[0].focus.has_youtube_rules());
+        assert!(!snap_a.browser.as_ref().unwrap().connected);
+
+        // End Case A before testing Case B + connected scheduled session.
+        let id_a = snap_a.sessions[0].id.clone();
+        engine
+            .execute(Action::EndSession {
+                id: id_a,
+                password: None,
+                challenge_answer: None,
+            })
+            .unwrap();
+
+        // 2. Connect extension via HTTP, create Case B schedule, disconnect via HTTP, tick() to start.
+        post_sync(false);
+        let now = clock::now();
+        let (weekday, minutes) = crate::schedules::local_weekday_and_minutes(now);
+        let end = (minutes + 60) % 1440;
+        let end = if end == minutes {
+            (end + 1) % 1440
+        } else {
+            end
+        };
+        engine
+            .execute(Action::CreateSchedule {
+                title: "Live Case B".into(),
+                days: vec![weekday],
+                start_time: format!("{:02}:{:02}", minutes / 60, minutes % 60),
+                end_time: format!("{:02}:{:02}", end / 60, end % 60),
+                focus: FocusConfig {
+                    browser_app: "com.brave.browser".into(),
+                    domains: vec!["reddit.com".into()],
+                    ..Default::default()
+                },
+                enabled: true,
+                lock_changes: false,
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        post_sync(true);
+        engine.tick().unwrap();
+        let snap_b = engine.snapshot().unwrap();
+        let sess_b = snap_b
+            .sessions
+            .iter()
+            .find(|s| s.title == "Live Case B")
+            .unwrap();
+        assert_eq!(sess_b.status, Status::Running);
+        assert!(sess_b.preparing_error.is_none());
+        assert!(sess_b.had_connected_extension);
+        assert!(!sess_b.focus.has_youtube_rules());
+        assert!(!snap_b.browser.as_ref().unwrap().connected);
+
+        // 3. Reconnect extension via HTTP: same scheduled flow with connected extension stays connected.
+        post_sync(false);
+        let snap_c = engine.snapshot().unwrap();
+        assert!(snap_c.browser.as_ref().unwrap().connected);
     }
 }

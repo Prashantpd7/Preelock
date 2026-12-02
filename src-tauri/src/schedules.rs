@@ -76,6 +76,9 @@ pub struct Schedule {
     /// no warnings fired.
     #[serde(default)]
     pub warning_fired: Vec<String>,
+    /// True when the schedule's browser extension was connected at creation.
+    #[serde(default)]
+    pub had_connected_extension: bool,
     pub created_at: i64,
 }
 
@@ -153,6 +156,9 @@ pub struct OneShot {
     /// this list can never leak. Serde-default.
     #[serde(default)]
     pub warning_fired: Vec<u32>,
+    /// True when the one-shot's browser extension was connected at creation.
+    #[serde(default)]
+    pub had_connected_extension: bool,
     pub created_at: i64,
 }
 
@@ -531,6 +537,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: 0,
         }
     }
@@ -618,6 +625,7 @@ mod tests {
             focus: FocusConfig::default(),
             fire_at_ms,
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: 0,
         }
     }
@@ -744,6 +752,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: 0,
         };
         let key_now = window_occurrence_key(&sched, now).unwrap();

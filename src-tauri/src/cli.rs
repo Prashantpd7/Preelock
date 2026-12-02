@@ -1136,6 +1136,7 @@ mod tests {
             preparing_error: None,
             preparing_had_connected_browser: false,
             extension_bypassed: false,
+            had_connected_extension: false,
         };
         snapshot.sessions.push(session.clone());
         let text = format_status(&snapshot, 1000);
@@ -1210,6 +1211,7 @@ mod tests {
             preparing_error: None,
             preparing_had_connected_browser: false,
             extension_bypassed: false,
+            had_connected_extension: false,
         };
         snapshot.sessions.push(session.clone());
         database.save(&snapshot).unwrap();

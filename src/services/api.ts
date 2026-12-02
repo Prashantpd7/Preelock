@@ -3,8 +3,10 @@ import type {
   Action,
   BlockAttempt,
   Capability,
+  IntegrityStatus,
   Snapshot,
   FocusSetup,
+  SecurityGuards,
 } from '../types';
 export const desktop = isTauri();
 export const emptySnapshot: Snapshot = {
@@ -90,6 +92,23 @@ export const api = {
     desktop
       ? withTimeout(invoke<Snapshot>('snapshot'), 20_000, 'Snapshot')
       : Promise.resolve(emptySnapshot),
+  securityGuards: (isEngineDown = false) =>
+    desktop
+      ? withTimeout(
+          invoke<SecurityGuards>('security_guards', { isEngineDown }),
+          5_000,
+          'Security guards',
+        )
+      : Promise.resolve(null),
+  integrityStatus: () =>
+    desktop
+      ? invoke<IntegrityStatus>('integrity_status')
+      : Promise.resolve({
+          valid: true,
+          summary: '',
+          violations: [],
+          checked_at_ms: 0,
+        }),
   execute: (action: Action) =>
     desktop
       ? withTimeout(invoke<Snapshot>('execute', { action }), 20_000, 'Save')
@@ -203,6 +222,7 @@ export type UpdateInstallChannel = 'direct' | 'microsoft_store';
 export interface UpdateCheckResult {
   available: boolean;
   required?: boolean;
+  mandatory?: boolean;
   check_failed?: boolean;
   version: string;
   notes: string;

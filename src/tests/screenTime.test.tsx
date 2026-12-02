@@ -230,10 +230,10 @@ it('closes the category menu on Escape without saving', async () => {
   expect(api.execute).not.toHaveBeenCalled();
 });
 
-it('renders the App lock section with both options below the usage list', async () => {
+it('renders the lock options section without an App lock heading below the usage list', async () => {
   seed([['Alpha App', 60]]);
   await screen.findByText('Apps and websites');
-  expect(screen.getByText('App lock')).toBeInTheDocument();
+  expect(screen.queryByText('App lock')).not.toBeInTheDocument();
   // Both options are expanders; expanding one calls no backend action.
   const blockApps = screen.getByRole('button', { name: 'Block apps' });
   const blockWebsites = screen.getByRole('button', { name: 'Block websites' });
@@ -242,9 +242,7 @@ it('renders the App lock section with both options below the usage list', async 
   const user = userEvent.setup();
   await user.click(blockApps);
   expect(blockApps).toHaveAttribute('aria-expanded', 'true');
-  expect(
-    screen.getByRole('button', { name: 'Block for a set time' }),
-  ).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Blocked' })).toBeInTheDocument();
   expect(api.execute).not.toHaveBeenCalled();
 });
 

@@ -51,6 +51,7 @@ export function AppLayout() {
   const { pathname, search, key } = useLocation();
   const activePath = pagePaths.includes(pathname) ? pathname : '/';
   const error = useAppStore((s) => s.error);
+  const integrityStatus = useAppStore((s) => s.integrityStatus);
   const isEngineDown = useAppStore((s) => s.isEngineDown);
   const restartEngine = useAppStore((s) => s.restartEngine);
   const clearSessionBlocks = useAppStore((s) => s.clearSessionBlocks);
@@ -169,6 +170,21 @@ export function AppLayout() {
       >
         <main>
           <AppNotice />
+          {integrityStatus && !integrityStatus.valid && (
+            <div
+              className="error integrity-warning-banner"
+              role="alert"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '12px 16px',
+                marginBottom: '16px',
+              }}
+            >
+              <span>{integrityStatus.summary}</span>
+            </div>
+          )}
           {updater.warningMessage && (
             <div className="notice update-warning-banner" role="status">
               <span>{updater.warningMessage}</span>

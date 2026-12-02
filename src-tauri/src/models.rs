@@ -164,6 +164,12 @@ pub struct Session {
     /// skips extension acknowledgement / fail-closed browser blocking.
     #[serde(default)]
     pub extension_bypassed: bool,
+    /// True when the session's browser extension was connected at the time
+    /// this scheduled or one-shot session was created, so if it disconnects
+    /// before/during the run without YouTube rules, the banner offers
+    /// "Connect extension".
+    #[serde(default)]
+    pub had_connected_extension: bool,
     /// Durable persistence metadata: intended end wall-clock timestamp,
     /// per-occurrence schedule key (anti-duplicate restart guard),
     /// last durable checkpoint & enforcement confirmation timestamps,
@@ -564,6 +570,11 @@ pub enum Action {
     },
     SetAppLockStrict {
         id: String,
+        /// Daily-limit strict blocks are chosen for 7/14/21/28
+        /// days; timed locks keep their existing no-expiry strict
+        /// behavior and send no days.
+        #[serde(default)]
+        days: Option<u32>,
     },
     /// Initiate a 20-second countdown for strict mode on a target category (apps, sites, adult).
     StartStrictBlock {

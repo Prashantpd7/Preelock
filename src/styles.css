@@ -2098,6 +2098,9 @@ button.connected-button {
   box-shadow: 0 20px 100px #0008;
   margin: auto;
 }
+.settings-dialog:focus {
+  outline: none;
+}
 .settings-dialog::backdrop {
   background: #0008;
   backdrop-filter: blur(4px);
@@ -3052,14 +3055,13 @@ button.screen-time-category:focus-visible {
   color: var(--accent);
 }
 
-/* Screen Time page: App lock section — "Block apps" / "Block websites"
-   are expanders (accordion: opening one closes the other) holding the
-   timed-block and daily-limit forms plus each kind's Active blocks
-   list. The section is a .panel directly after the usage list, so the
-   existing card-gap rule (main > div > .panel + .panel) gives it the
-   same 32px gap as every other card pair on the page. */
-.screen-time-lock h2 {
-  margin-bottom: 16px;
+/* Screen Time page: lock options section — "Block apps" / "Block websites" /
+   "Block adult websites" expanders (accordion: opening one closes the other)
+   holding the timed-block and daily-limit forms plus each kind's Active blocks
+   list. Explicit 32px top margin matches the 32px gap between the other
+   sections on the Screen Time page. */
+.screen-time-lock {
+  margin-top: 32px;
 }
 .screen-time-lock-options {
   display: flex;
@@ -3101,36 +3103,191 @@ button.screen-time-category:focus-visible {
   gap: 16px;
   padding: 4px 0 8px 32px;
 }
-/* Mode toggle: two visually separate pill buttons — the shared segmented
-   container read as one button, so each option gets its own pill with an
-   8px gap. The selected option reuses the app's filled-accent treatment. */
+/* Mode buttons: two equal-width action tiles at the top of the panel. The
+   icon badge and the shared minimum height keep both options aligned, with
+   or without the form below. The selected option only keeps an accent
+   border, so it reads as selected without glowing like a filled button. */
 .screen-time-lock-modes {
-  display: inline-flex;
-  gap: 8px;
-  margin-bottom: 0;
-  align-self: flex-start;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-self: stretch;
 }
 .screen-time-lock-modes button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 58px;
+  padding: 11px 14px;
   border: 1px solid var(--border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--muted);
-  padding: 8px 16px;
-  font-weight: 500;
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: left;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    transform 0.15s ease;
 }
 .screen-time-lock-modes button:hover {
   filter: none;
-  color: var(--text);
+  border-color: var(--accent);
+  background: var(--hover);
+}
+.screen-time-lock-modes button:active {
+  transform: translateY(1px);
 }
 .screen-time-lock-modes button[aria-pressed='true'] {
-  background: var(--accent);
-  border-color: transparent;
-  color: #172213;
+  background: var(--hover);
+  border-color: var(--accent);
+  color: var(--text);
 }
+.screen-time-lock-mode-icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--hover);
+  color: var(--accent);
+}
+.screen-time-lock-mode-label {
+  min-width: 0;
+}
+/* Count chip on each block-type button: the number of apps/websites
+   currently blocked by that rule kind. */
+.screen-time-lock-mode-count {
+  display: inline-grid;
+  flex-shrink: 0;
+  place-items: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+/* Add-block row: one long row shaped like an active block, sitting above
+   the active list and opening the add form for the selected block type. */
+.screen-time-lock-add {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+.screen-time-lock-add:hover {
+  filter: none;
+  border-color: var(--accent);
+  background: var(--hover);
+}
+.screen-time-lock-add-icon {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--hover);
+  color: var(--accent);
+}
+.screen-time-lock-add-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.screen-time-lock-add-meta strong {
+  overflow: hidden;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.screen-time-lock-add-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.screen-time-lock-add-sub .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.screen-time-lock-add-action {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--accent);
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+.screen-time-lock-add:hover .screen-time-lock-add-action {
+  border-color: var(--accent);
+}
+
 .screen-time-lock-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.screen-time-lock-form-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.screen-time-lock-form-head strong {
+  font-size: 14px;
+}
+.strict-duration-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.strict-duration-option {
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+.strict-duration-option:hover,
+.strict-duration-option[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--hover);
 }
 .screen-time-lock-form label,
 .screen-time-lock-form .screen-time-lock-field {
@@ -3173,6 +3330,32 @@ button.screen-time-category:focus-visible {
   justify-content: flex-end;
   gap: 10px;
 }
+.screen-time-lock-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: 9px;
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+.screen-time-lock-notice svg {
+  flex-shrink: 0;
+  color: var(--amber, #f59e0b);
+}
+/* Active blocks list: one card holding every block in this section. */
+.screen-time-lock-active {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.screen-time-lock-active .screen-time-lock-subhead {
+  margin: 0;
+}
 .screen-time-lock-subhead {
   font-size: 13px;
   margin: 0 0 12px;
@@ -3180,15 +3363,24 @@ button.screen-time-category:focus-visible {
 .screen-time-lock-list {
   list-style: none;
   margin: 0;
-  padding: 0;
+  padding: 0 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.screen-time-lock-list > li + li {
+  border-top: 1px solid var(--border);
 }
 .screen-time-lock-row {
   display: flex;
   align-items: center;
   gap: 12px;
+}
+.screen-time-lock-list .screen-time-lock-row {
+  padding: 11px 0;
 }
 .screen-time-lock-row-meta {
   flex: 1;

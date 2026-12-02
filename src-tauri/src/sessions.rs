@@ -302,6 +302,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                 preparing_error: None,
                 preparing_had_connected_browser: false,
                 extension_bypassed: false,
+                had_connected_extension: false,
             });
         }
         // Reject the old IPC command as well as removing its UI. Keep the
@@ -377,6 +378,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                 lock,
                 lock_state,
                 warning_fired: vec![],
+                had_connected_extension: false,
                 created_at: now,
             })?;
             data.schedules.push(schedule);
@@ -461,6 +463,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                 // warnings (pruning in the warning evaluation
                 // drops keys for instances that no longer match).
                 warning_fired: existing.warning_fired.clone(),
+                had_connected_extension: existing.had_connected_extension,
                 created_at,
             })?;
             let slot = data
@@ -554,6 +557,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                     focus,
                     fire_at_ms,
                     warning_fired: vec![],
+                    had_connected_extension: false,
                     created_at: now,
                 },
                 now,
@@ -669,6 +673,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                     rule,
                     enabled: true,
                     strict: false,
+                    strict_until_ms: None,
                     created_at: now,
                 },
                 now,
@@ -682,7 +687,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                 .position(|l| l.id == id)
                 .ok_or("App lock not found.")?;
             let lock = &data.app_locks[index];
-            if lock.strict {
+            if crate::applocks::strict_active(lock, now) {
                 return Err("Strict block is active for this lock. It cannot be deleted or bypassed until expired.".into());
             }
             if lock.kind == crate::allowances::TargetKind::App
@@ -699,13 +704,26 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
             }
             data.app_locks.remove(index);
         }
-        Action::SetAppLockStrict { id } => {
+        Action::SetAppLockStrict { id, days } => {
             let index = data
                 .app_locks
                 .iter()
                 .position(|l| l.id == id)
                 .ok_or("App lock not found.")?;
-            data.app_locks[index].strict = true;
+            if let Some(days) = days {
+                if !matches!(days, 7 | 14 | 21 | 28) {
+                    return Err("Choose a strict block duration of 7, 14, 21, or 28 days.".into());
+                }
+                if !matches!(
+                    data.app_locks[index].rule,
+                    crate::applocks::LockRule::DailyLimit { .. }
+                ) {
+                    return Err("A strict block duration can only be set for a daily limit.".into());
+                }
+            }
+            let lock = &mut data.app_locks[index];
+            lock.strict = true;
+            lock.strict_until_ms = days.map(|days| now + i64::from(days) * 86_400_000);
         }
         Action::StartStrictBlock { target, days } => match target {
             crate::models::StrictTarget::Adult => {
@@ -952,6 +970,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
             s.preparing_error = None;
             s.preparing_had_connected_browser = false;
             s.extension_bypassed = false;
+            s.had_connected_extension = false;
             s.status = Status::Ready;
             s.started_at = None;
             s.ended_at = None;
@@ -1374,6 +1393,7 @@ mod tests {
             &mut d,
             Action::SetAppLockStrict {
                 id: lock_id.clone(),
+                days: None,
             },
             now,
         )
@@ -1414,6 +1434,7 @@ mod tests {
             &mut d,
             Action::SetAppLockStrict {
                 id: lock_id.clone(),
+                days: None,
             },
             now,
         )
@@ -1425,6 +1446,7 @@ mod tests {
             &mut d,
             Action::SetAppLockStrict {
                 id: lock_id.clone(),
+                days: None,
             },
             now,
         )
@@ -1446,6 +1468,116 @@ mod tests {
             .contains("Strict block is active for this lock"));
         assert_eq!(d.app_locks.len(), 1);
         assert!(d.app_locks[0].strict);
+    }
+
+    #[test]
+    fn daily_limit_strict_duration_expires_but_keeps_the_block() {
+        let mut d = Snapshot::default();
+        let now = 1_000_000;
+        apply(
+            &mut d,
+            Action::CreateAppLock {
+                title: "Reddit".into(),
+                kind: crate::allowances::TargetKind::Site,
+                target: "reddit.com".into(),
+                rule: crate::applocks::AppLockRuleInput::DailyLimit { limit_minutes: 60 },
+            },
+            now,
+        )
+        .unwrap();
+        let lock_id = d.app_locks[0].id.clone();
+
+        // Only the four presets are accepted.
+        assert!(apply(
+            &mut d,
+            Action::SetAppLockStrict {
+                id: lock_id.clone(),
+                days: Some(5),
+            },
+            now,
+        )
+        .is_err());
+
+        apply(
+            &mut d,
+            Action::SetAppLockStrict {
+                id: lock_id.clone(),
+                days: Some(14),
+            },
+            now,
+        )
+        .unwrap();
+        assert!(d.app_locks[0].strict);
+        assert_eq!(d.app_locks[0].strict_until_ms, Some(now + 14 * 86_400_000));
+
+        // Deletion is refused before the chosen date.
+        let before_expiry = now + 14 * 86_400_000 - 1;
+        let res = apply(
+            &mut d,
+            Action::DeleteAppLock {
+                id: lock_id.clone(),
+            },
+            before_expiry,
+        );
+        assert!(res.is_err());
+        assert!(res
+            .unwrap_err()
+            .contains("Strict block is active for this lock"));
+
+        // At the date the block stays, but Strict can be enabled again.
+        let expiry = now + 14 * 86_400_000;
+        assert!(!crate::applocks::strict_active(&d.app_locks[0], expiry));
+        assert_eq!(d.app_locks.len(), 1);
+        apply(
+            &mut d,
+            Action::SetAppLockStrict {
+                id: lock_id.clone(),
+                days: Some(7),
+            },
+            expiry,
+        )
+        .unwrap();
+        assert_eq!(
+            d.app_locks[0].strict_until_ms,
+            Some(expiry + 7 * 86_400_000)
+        );
+
+        // Once that second duration also passes, the block can be removed.
+        apply(
+            &mut d,
+            Action::DeleteAppLock { id: lock_id },
+            expiry + 7 * 86_400_000,
+        )
+        .unwrap();
+        assert!(d.app_locks.is_empty());
+    }
+
+    #[test]
+    fn strict_duration_is_rejected_for_timed_locks() {
+        let mut d = Snapshot::default();
+        let now = 1_000_000;
+        apply(
+            &mut d,
+            Action::CreateAppLock {
+                title: "Game".into(),
+                kind: crate::allowances::TargetKind::App,
+                target: "com.example.game".into(),
+                rule: crate::applocks::AppLockRuleInput::Timed { minutes: 60 },
+            },
+            now,
+        )
+        .unwrap();
+        let timed_id = d.app_locks[0].id.clone();
+        let err = apply(
+            &mut d,
+            Action::SetAppLockStrict {
+                id: timed_id,
+                days: Some(7),
+            },
+            now,
+        )
+        .unwrap_err();
+        assert!(err.contains("only be set for a daily limit"));
     }
 
     #[test]
@@ -1777,6 +1909,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: now,
         }
     }

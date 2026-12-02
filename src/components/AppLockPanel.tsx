@@ -1,9 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarClock,
   ChevronRight,
+  Clock,
   Globe,
   LayoutGrid,
+  Plus,
   ShieldAlert,
   X,
 } from 'lucide-react';
@@ -38,6 +41,23 @@ type LockMode = 'timed' | 'daily';
 
 type Execute = (action: Action) => Promise<boolean>;
 
+/** Locks of one card ("Block apps" or "Block websites"). */
+function panelLocksFor(kind: 'app' | 'site', locks: AppLock[]): AppLock[] {
+  return locks.filter((lock) => lock.kind === kind);
+}
+
+/** One entry per app or website: the same target never appears twice in
+ *  a card, whichever group it was added under. */
+function sameAppLockTarget(
+  kind: 'app' | 'site',
+  a: string,
+  b: string,
+): boolean {
+  return kind === 'site'
+    ? normalizeAppLockDomain(a) === normalizeAppLockDomain(b)
+    : a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
 /** App lock section of the Screen Time page: expandable "Block apps" /
  *  "Block websites" / "Block adult websites" panels, each with
  *  independent background enforcement. */
@@ -64,6 +84,7 @@ export function AppLockPanel() {
 
   const body = (kind: 'app' | 'site') => (
     <AppLockPanelBody
+      key={kind}
       kind={kind}
       locks={locks}
       strictState={kind === 'app' ? data.strict_apps : data.strict_sites}
@@ -77,7 +98,6 @@ export function AppLockPanel() {
 
   return (
     <section className="panel screen-time-lock">
-      <h2>App lock</h2>
       <div className="screen-time-lock-options">
         <button
           type="button"
@@ -143,10 +163,22 @@ function AppLockPanelBody({
   busy: boolean;
   execute: Execute;
 }) {
-  const [mode, setMode] = useState<LockMode | null>(null);
+  // Which block type's active blocks are shown, and which type's add form
+  // is open. Only one of the two is visible at a time.
+  const [selected, setSelected] = useState<LockMode | null>(null);
+  const [adding, setAdding] = useState<LockMode | null>(null);
   const [installedApps, setInstalledApps] = useState<
     { id: string; name: string }[]
   >([]);
+
+  // Counts shown on the two block-type buttons.
+  const panelLocks = panelLocksFor(kind, locks);
+  const timedCount = panelLocks.filter(
+    (lock) => lock.rule.type === 'timed',
+  ).length;
+  const dailyCount = panelLocks.filter(
+    (lock) => lock.rule.type === 'daily_limit',
+  ).length;
 
   useEffect(() => {
     if (kind !== 'app') return;
@@ -161,7 +193,7 @@ function AppLockPanelBody({
     return () => {
       active = false;
     };
-  }, [kind, mode]);
+  }, [kind, adding]);
 
   return (
     <div className="screen-time-lock-panel">
@@ -172,45 +204,91 @@ function AppLockPanelBody({
       >
         <button
           type="button"
-          aria-pressed={mode === 'timed'}
-          onClick={() =>
-            setMode((current) => (current === 'timed' ? null : 'timed'))
-          }
+          className="screen-time-lock-mode"
+          aria-pressed={selected === 'timed'}
+          onClick={() => {
+            setAdding(null);
+            setSelected((current) => (current === 'timed' ? null : 'timed'));
+          }}
         >
-          Block for a set time
+          <span className="screen-time-lock-mode-icon" aria-hidden="true">
+            <Clock size={18} />
+          </span>
+          <span className="screen-time-lock-mode-label">Blocked</span>
+          <span className="screen-time-lock-mode-count" aria-hidden="true">
+            {timedCount}
+          </span>
         </button>
         <button
           type="button"
-          aria-pressed={mode === 'daily'}
-          onClick={() =>
-            setMode((current) => (current === 'daily' ? null : 'daily'))
-          }
+          className="screen-time-lock-mode"
+          aria-pressed={selected === 'daily'}
+          onClick={() => {
+            setAdding(null);
+            setSelected((current) => (current === 'daily' ? null : 'daily'));
+          }}
         >
-          Block after daily limit
+          <span className="screen-time-lock-mode-icon" aria-hidden="true">
+            <CalendarClock size={18} />
+          </span>
+          <span className="screen-time-lock-mode-label">Daily limit</span>
+          <span className="screen-time-lock-mode-count" aria-hidden="true">
+            {dailyCount}
+          </span>
         </button>
       </div>
-      {mode && (
+      {adding ? (
         <AppLockForm
-          key={mode}
+          key={adding}
           kind={kind}
-          mode={mode}
+          mode={adding}
+          locks={locks}
           installedApps={installedApps}
           buckets={buckets}
           busy={busy}
           execute={execute}
-          onDone={() => setMode(null)}
+          onDone={() => setAdding(null)}
         />
-      )}
-      <AppLockList
-        kind={kind}
-        locks={locks}
-        strictState={strictState}
-        buckets={buckets}
-        todayMs={todayMs}
-        nowMs={nowMs}
-        busy={busy}
-        execute={execute}
-      />
+      ) : selected ? (
+        <>
+          <button
+            type="button"
+            className="screen-time-lock-add"
+            aria-label={kind === 'app' ? 'Add app block' : 'Add website block'}
+            onClick={() => setAdding(selected)}
+          >
+            <span className="screen-time-lock-add-icon" aria-hidden="true">
+              <Plus size={18} />
+            </span>
+            <span className="screen-time-lock-add-meta">
+              <strong>
+                {kind === 'app' ? 'Add app block' : 'Add website block'}
+              </strong>
+              <span className="screen-time-lock-add-sub">
+                <span className="muted small">
+                  {selected === 'daily'
+                    ? 'Block after the daily limit'
+                    : 'Block for a chosen duration'}
+                </span>
+              </span>
+            </span>
+            <span className="screen-time-lock-add-action" aria-hidden="true">
+              <Plus size={16} />
+            </span>
+          </button>
+          <AppLockList
+            kind={kind}
+            mode={selected}
+            locks={locks}
+            strictState={strictState}
+            buckets={buckets}
+            todayMs={todayMs}
+            nowMs={nowMs}
+            busy={busy}
+            execute={execute}
+          />
+        </>
+      ) : null}
     </div>
   );
 }
@@ -218,6 +296,7 @@ function AppLockPanelBody({
 function AppLockForm({
   kind,
   mode,
+  locks,
   installedApps,
   buckets,
   busy,
@@ -226,6 +305,7 @@ function AppLockForm({
 }: {
   kind: 'app' | 'site';
   mode: LockMode;
+  locks: AppLock[];
   installedApps: { id: string; name: string }[];
   buckets: ScreenTimeBucket[];
   busy: boolean;
@@ -241,6 +321,17 @@ function AppLockForm({
     mode === 'timed' ? '60' : '30',
   );
   const [problem, setProblem] = useState('');
+  const [notice, setNotice] = useState<{ text: string; id: number } | null>(
+    null,
+  );
+  const noticeSeq = useRef(0);
+
+  // The "already added" warning clears itself after 5 seconds.
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
 
   // The picker defaults to the first app alphabetically until the user picks one.
   const effectiveAppTarget = appTarget || apps[0]?.target || '';
@@ -265,6 +356,20 @@ function AppLockForm({
     });
     if (validation) {
       setProblem(validation);
+      setNotice(null);
+      return;
+    }
+    if (
+      locks.some(
+        (lock) =>
+          lock.kind === kind && sameAppLockTarget(kind, lock.target, target),
+      )
+    ) {
+      setProblem('');
+      setNotice({
+        text: `${title.trim()} is already added`,
+        id: ++noticeSeq.current,
+      });
       return;
     }
     const ok = await execute({
@@ -284,6 +389,14 @@ function AppLockForm({
 
   return (
     <form className="screen-time-lock-form" onSubmit={submit}>
+      <div className="screen-time-lock-form-head">
+        <strong>
+          {kind === 'app' ? 'Add app block' : 'Add website block'}
+        </strong>
+        <span className="screen-time-lock-tag">
+          {mode === 'timed' ? 'Set time' : 'Daily limit'}
+        </span>
+      </div>
       {kind === 'app' ? (
         apps.length ? (
           <div className="screen-time-lock-field">
@@ -303,6 +416,7 @@ function AppLockForm({
                 onChange={(value) => {
                   setAppTarget(value);
                   setProblem('');
+                  setNotice(null);
                 }}
                 options={apps.map((app) => ({
                   value: app.target,
@@ -323,6 +437,7 @@ function AppLockForm({
               onChange={(e) => {
                 setSiteInput(e.target.value);
                 setProblem('');
+                setNotice(null);
               }}
               placeholder="e.g. youtube.com"
               autoComplete="off"
@@ -362,10 +477,17 @@ function AppLockForm({
           onValueChange={setMinutesText}
         />
       </label>
-      {problem && (
-        <p className="error small" role="alert">
-          {problem}
+      {notice ? (
+        <p className="screen-time-lock-notice" role="alert">
+          <AlertTriangle size={15} aria-hidden="true" />
+          {notice.text}
         </p>
+      ) : (
+        problem && (
+          <p className="error small" role="alert">
+            {problem}
+          </p>
+        )
       )}
       <div className="screen-time-lock-actions">
         <button type="button" className="secondary" onClick={onDone}>
@@ -381,6 +503,7 @@ function AppLockForm({
 
 function AppLockList({
   kind,
+  mode,
   locks,
   strictState,
   buckets,
@@ -390,6 +513,7 @@ function AppLockList({
   execute,
 }: {
   kind: 'app' | 'site';
+  mode: LockMode;
   locks: AppLock[];
   strictState?: StrictBlockState;
   buckets: ScreenTimeBucket[];
@@ -398,30 +522,53 @@ function AppLockList({
   busy: boolean;
   execute: Execute;
 }) {
-  // Newest first.
+  // Newest first, limited to the block type selected above.
+  const wantsTimed = mode === 'timed';
   const panelLocks = locks
-    .filter((lock) => lock.kind === kind)
+    .filter(
+      (lock) =>
+        lock.kind === kind &&
+        (wantsTimed
+          ? lock.rule.type === 'timed'
+          : lock.rule.type === 'daily_limit'),
+    )
     .sort((a, b) => b.created_at - a.created_at);
 
-  // Lock awaiting strict confirmation: the toggle opens the popup,
-  // Strict only turns on when "Block" is pressed.
+  // Daily-limit strict first asks for a duration (7/14/21/28 days),
+  // then the existing confirmation. The toggle only opens the popup;
+  // Strict turns on when the confirmation's "Block" is pressed.
+  const [durationLock, setDurationLock] = useState<AppLock | null>(null);
   const [confirmLock, setConfirmLock] = useState<AppLock | null>(null);
+  const [confirmDays, setConfirmDays] = useState<number | undefined>();
   const [confirmProblem, setConfirmProblem] = useState('');
 
+  const guards = useAppStore((s) => s.securityGuards);
   const isStrictLocked = Boolean(
-    strictState?.strict &&
-    strictState?.ends_at_ms &&
-    nowMs < strictState.ends_at_ms,
+    guards
+      ? kind === 'app'
+        ? guards.strict_apps_locked
+        : guards.strict_sites_locked
+      : strictState?.strict &&
+          strictState?.ends_at_ms &&
+          nowMs < strictState.ends_at_ms,
   );
 
   return (
-    <div>
+    <div className="screen-time-lock-active">
       <h3 className="screen-time-lock-subhead">Active blocks</h3>
       {panelLocks.length ? (
         <ul className="screen-time-lock-list">
           {panelLocks.map((lock) => {
             const status = appLockStatus(lock, buckets, todayMs, nowMs);
-            const isStrict = Boolean(lock.strict || isStrictLocked);
+            const lockStrictActive = Boolean(
+              lock.strict &&
+              (!lock.strict_until_ms || nowMs < lock.strict_until_ms),
+            );
+            const isStrict = guards
+              ? (guards.strict_lock_ids.includes(lock.id) &&
+                  lockStrictActive) ||
+                isStrictLocked
+              : lockStrictActive || isStrictLocked;
             return (
               <li key={lock.id} className="screen-time-lock-row">
                 <RowIcon
@@ -447,8 +594,12 @@ function AppLockList({
                     checked={isStrict}
                     disabled={busy || isStrict}
                     onChange={(turnOn) => {
-                      if (turnOn) {
-                        setConfirmProblem('');
+                      if (!turnOn) return;
+                      setConfirmProblem('');
+                      if (lock.rule.type === 'daily_limit') {
+                        setDurationLock(lock);
+                      } else {
+                        setConfirmDays(undefined);
                         setConfirmLock(lock);
                       }
                     }}
@@ -478,9 +629,23 @@ function AppLockList({
             : 'No active website blocks.'}
         </p>
       )}
+      {durationLock && (
+        <StrictDurationDialog
+          key={durationLock.id}
+          lock={durationLock}
+          onCancel={() => setDurationLock(null)}
+          onContinue={(days) => {
+            setConfirmDays(days);
+            setConfirmLock(durationLock);
+            setDurationLock(null);
+          }}
+        />
+      )}
       {confirmLock && (
         <StrictBlockConfirmDialog
+          key={`${confirmLock.id}-${confirmDays ?? 'none'}`}
           lock={confirmLock}
+          days={confirmDays}
           buckets={buckets}
           todayMs={todayMs}
           nowMs={nowMs}
@@ -488,15 +653,19 @@ function AppLockList({
           problem={confirmProblem}
           onCancel={() => {
             setConfirmLock(null);
+            setConfirmDays(undefined);
             setConfirmProblem('');
           }}
           onConfirm={async () => {
-            const ok = await execute({
-              type: 'set_app_lock_strict',
-              id: confirmLock.id,
-            });
+            const id = confirmLock.id;
+            const ok = await execute(
+              confirmDays
+                ? { type: 'set_app_lock_strict', id, days: confirmDays }
+                : { type: 'set_app_lock_strict', id },
+            );
             if (ok) {
               setConfirmLock(null);
+              setConfirmDays(undefined);
               setConfirmProblem('');
             } else {
               setConfirmProblem(
@@ -511,14 +680,64 @@ function AppLockList({
   );
 }
 
+const STRICT_DAILY_PRESETS = [7, 14, 21, 28];
+
+/** Daily-limit strict blocks run for a chosen number of days. The
+ *  four presets keep the choice simple; after the chosen period the
+ *  daily-limit block keeps running and Strict block can be set again. */
+function StrictDurationDialog({
+  lock,
+  onCancel,
+  onContinue,
+}: {
+  lock: AppLock;
+  onCancel: () => void;
+  onContinue: (days: number) => void;
+}) {
+  const [days, setDays] = useState(7);
+  return (
+    <Modal title="Strict block duration" onClose={onCancel}>
+      <div className="dialog-stack">
+        <p>How long should {lock.title} stay strictly blocked?</p>
+        <div
+          className="strict-duration-grid"
+          role="group"
+          aria-label="Strict block duration"
+        >
+          {STRICT_DAILY_PRESETS.map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              className="strict-duration-option"
+              aria-pressed={days === preset}
+              onClick={() => setDays(preset)}
+            >
+              {preset} days
+            </button>
+          ))}
+        </div>
+        <div className="row controls" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="secondary" onClick={onCancel}>
+            Cancel
+          </button>
+          <button type="button" onClick={() => onContinue(days)}>
+            Block
+          </button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
 /** Confirm before a lock goes strict: strict cannot be undone, so the
  *  toggle opens this small popup first. The sentence names the exact
- *  time the lock will stay strict — the remaining time for a timed
- *  lock, until midnight for a daily-limit lock already blocking, or
- *  the rest of today once the daily limit is reached. Cancel changes
- *  nothing. */
+ *  time the lock will stay strict — the chosen date for a daily-limit
+ *  duration, the remaining time for a timed lock, until midnight for a
+ *  daily-limit lock already blocking, or the rest of today once the
+ *  daily limit is reached. Cancel changes nothing. */
 function StrictBlockConfirmDialog({
   lock,
+  days,
   buckets,
   todayMs,
   nowMs,
@@ -528,6 +747,7 @@ function StrictBlockConfirmDialog({
   onConfirm,
 }: {
   lock: AppLock;
+  days?: number;
   buckets: ScreenTimeBucket[];
   todayMs: number;
   nowMs: number;
@@ -536,13 +756,32 @@ function StrictBlockConfirmDialog({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const [secondsLeft, setSecondsLeft] = useState(5);
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(timer);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
   const status = appLockStatus(lock, buckets, todayMs, nowMs);
+  const strictEndMs = days ? nowMs + days * 86_400_000 : null;
   const duration =
     lock.rule.type === 'timed'
       ? `for the next ${formatAppLockMinutes(lock.rule.ends_at_ms - nowMs)}`
-      : status.enforced
-        ? 'until midnight'
-        : 'for the rest of today once the daily limit is reached';
+      : strictEndMs
+        ? status.enforced
+          ? `until ${formatStrictDateTime(strictEndMs)}`
+          : `until ${formatStrictDateTime(strictEndMs)}, starting when its daily limit is reached`
+        : status.enforced
+          ? 'until midnight'
+          : 'for the rest of today once the daily limit is reached';
   return (
     <Modal title="Strict block" onClose={onCancel}>
       <div className="dialog-stack">
@@ -564,8 +803,12 @@ function StrictBlockConfirmDialog({
           >
             Cancel
           </button>
-          <button type="button" onClick={onConfirm} disabled={busy}>
-            Block
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={busy || secondsLeft > 0}
+          >
+            {secondsLeft > 0 ? String(secondsLeft) : 'Block'}
           </button>
         </div>
       </div>
@@ -573,7 +816,7 @@ function StrictBlockConfirmDialog({
   );
 }
 
-const STRICT_DAY_PRESETS = [1, 2, 3, 5, 7];
+const STRICT_DAY_PRESETS = [1, 2, 3, 5, 7, 14, 21];
 
 function formatStrictRemaining(ms: number): string {
   const mins = Math.max(0, Math.floor(ms / 60_000));
@@ -611,8 +854,11 @@ function AdultBlockPanelBody({
 }) {
   const [selectedDays, setSelectedDays] = useState(1);
 
+  const guards = useAppStore((s) => s.securityGuards);
   const isEnabled = Boolean(adultBlock?.enabled);
-  const isStrict = Boolean(adultBlock?.strict);
+  const isStrict = guards
+    ? guards.strict_adult_locked
+    : Boolean(adultBlock?.strict);
   const endsAt = adultBlock?.ends_at_ms ?? null;
   const isExpired = endsAt != null && endsAt <= nowMs;
   const isStrictActive = isEnabled && isStrict && !isExpired;
@@ -750,8 +996,7 @@ function AdultBlockPanelBody({
                     className="muted small"
                     style={{ margin: '2px 0 0', fontSize: '12px' }}
                   >
-                    Lock filtering for the chosen duration. Cannot be canceled
-                    or disabled until expired.
+                    Cannot be undone until the time is over.
                   </p>
                 </div>
                 <div className="adult-block-strict-controls">

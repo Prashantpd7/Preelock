@@ -718,6 +718,7 @@ mod tests {
                     },
                     enabled: true,
                     strict: false,
+                    strict_until_ms: None,
                     created_at: now - 60_000,
                 },
                 now - 2000,

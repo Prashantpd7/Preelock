@@ -385,6 +385,7 @@ mod tests {
             lock: Default::default(),
             lock_state: Default::default(),
             warning_fired: vec![],
+            had_connected_extension: false,
             created_at: 0,
         }
     }

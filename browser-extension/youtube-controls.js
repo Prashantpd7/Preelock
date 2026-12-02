@@ -266,7 +266,7 @@
     var sections = Object.keys(normalized);
     for (var i = 0; i < sections.length; i++) {
       var section = sections[i];
-      if (section === 'version') continue;
+      if (section === 'version' || section === 'enabled') continue;
       var keys = Object.keys(normalized[section]);
       for (var j = 0; j < keys.length; j++) {
         if (normalized[section][keys[j]] === true) return true;
@@ -535,6 +535,7 @@
         'ytd-rich-section-renderer:has(ytm-shorts-lockup-view-model)',
         'ytd-rich-section-renderer:has(ytm-shorts-lockup-view-model-v2)',
         'grid-shelf-view-model:has(a[href^="/shorts"])',
+        'yt-horizontal-list-renderer:has(a[href^="/shorts"])',
         'ytm-shorts-lockup-view-model',
         'ytm-shorts-lockup-view-model-v2',
         'ytm-reel-shelf-renderer',

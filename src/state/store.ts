@@ -1,8 +1,16 @@
 import { create } from 'zustand';
-import { api, emptySnapshot } from '../services/api';
-import type { Action, Capability, Snapshot } from '../types';
+import { api, desktop, emptySnapshot } from '../services/api';
+import type {
+  Action,
+  Capability,
+  IntegrityStatus,
+  SecurityGuards,
+  Snapshot,
+} from '../types';
 interface Store {
   data: Snapshot;
+  securityGuards: SecurityGuards | null;
+  integrityStatus: IntegrityStatus | null;
   capabilities: Capability[];
   loading: boolean;
   busy: boolean;
@@ -86,8 +94,51 @@ function startupGraceMessage(msg: string) {
     msg.includes('spawn cooldown')
   );
 }
+async function fetchSecurityGuards(
+  isEngineDown: boolean,
+): Promise<SecurityGuards | null> {
+  if (!desktop) return null;
+  try {
+    return await api.securityGuards(isEngineDown);
+  } catch {
+    return null;
+  }
+}
+async function fetchIntegrityStatus(): Promise<IntegrityStatus | null> {
+  if (!desktop) return null;
+  try {
+    return await api.integrityStatus();
+  } catch {
+    return null;
+  }
+}
+function syncIntegrityFromGuards(
+  guards: SecurityGuards | null,
+  current: IntegrityStatus | null,
+): IntegrityStatus | null {
+  if (!guards || guards.integrity_valid === undefined) return current;
+  if (!guards.integrity_valid) {
+    return {
+      valid: false,
+      summary: guards.integrity_summary ?? current?.summary ?? '',
+      violations: current?.violations ?? [],
+      checked_at_ms: Date.now(),
+    };
+  }
+  if (current && !current.valid) {
+    return {
+      valid: true,
+      summary: '',
+      violations: [],
+      checked_at_ms: Date.now(),
+    };
+  }
+  return current;
+}
 export const useAppStore = create<Store>((set, get) => ({
   data: emptySnapshot,
+  securityGuards: null,
+  integrityStatus: null,
   capabilities: [],
   loading: true,
   busy: false,
@@ -99,6 +150,10 @@ export const useAppStore = create<Store>((set, get) => ({
   clearError: () =>
     set((state) => ({ error: null, dismissedError: state.error })),
   initialize: async () => {
+    const integrityStatus = await fetchIntegrityStatus();
+    if (integrityStatus) {
+      set({ integrityStatus });
+    }
     await get().refresh();
     try {
       set({ capabilities: await api.capabilities() });
@@ -112,16 +167,30 @@ export const useAppStore = create<Store>((set, get) => ({
     return queue(async () => {
       try {
         const snap = await api.snapshot();
+        const guards = await fetchSecurityGuards(false);
         consecutiveStartupWaits = 0;
         if (snap) {
-          set({
+          set((state) => ({
             data: snap,
+            ...(guards ? { securityGuards: guards } : {}),
+            integrityStatus: syncIntegrityFromGuards(
+              guards,
+              state.integrityStatus,
+            ),
             loading: false,
             isEngineDown: false,
             dismissedError: null,
-          });
+          }));
         } else {
-          set({ loading: false, isEngineDown: false });
+          set((state) => ({
+            ...(guards ? { securityGuards: guards } : {}),
+            integrityStatus: syncIntegrityFromGuards(
+              guards,
+              state.integrityStatus,
+            ),
+            loading: false,
+            isEngineDown: false,
+          }));
         }
       } catch (error) {
         const msg = message(error);
@@ -135,7 +204,12 @@ export const useAppStore = create<Store>((set, get) => ({
         }
         consecutiveStartupWaits = 0;
         const engineDown = engineDownMessage(msg);
+        const guards =
+          engineDown || get().isEngineDown
+            ? await fetchSecurityGuards(true)
+            : null;
         set((state) => ({
+          ...(guards ? { securityGuards: guards } : {}),
           loading: false,
           isEngineDown: engineDown || state.isEngineDown,
           // While the engine-down banner is showing there is exactly one
@@ -174,9 +248,11 @@ export const useAppStore = create<Store>((set, get) => ({
     return queue(async () => {
       try {
         const snap = await api.turnPreelockOff();
+        const guards = await fetchSecurityGuards(false);
         if (snap) {
           set({
             data: snap,
+            ...(guards ? { securityGuards: guards } : {}),
             loading: false,
             isEngineDown: false,
           });
@@ -201,14 +277,24 @@ export const useAppStore = create<Store>((set, get) => ({
     return queue(async () => {
       try {
         const snap = await api.execute(action);
+        const guards = await fetchSecurityGuards(false);
         if (snap) {
-          set({ data: snap });
+          set((state) => ({
+            data: snap,
+            ...(guards ? { securityGuards: guards } : {}),
+            integrityStatus: syncIntegrityFromGuards(
+              guards,
+              state.integrityStatus,
+            ),
+          }));
         }
         return true;
       } catch (error) {
         const msg = message(error);
+        const integrity = await fetchIntegrityStatus();
         const engineDown = engineDownMessage(msg);
         set((state) => ({
+          ...(integrity ? { integrityStatus: integrity } : {}),
           isEngineDown: engineDown || state.isEngineDown,
           error:
             engineDown || state.isEngineDown
@@ -229,8 +315,12 @@ export const useAppStore = create<Store>((set, get) => ({
     return queue(async () => {
       try {
         const snap = await api.cancelErroredSession(id);
+        const guards = await fetchSecurityGuards(get().isEngineDown);
         if (snap) {
-          set({ data: snap });
+          set({
+            data: snap,
+            ...(guards ? { securityGuards: guards } : {}),
+          });
         }
         return true;
       } catch (error) {

@@ -18,6 +18,7 @@ pub(crate) mod engine;
 pub(crate) mod engine_lock;
 pub mod focus;
 mod frozen;
+pub mod integrity;
 pub mod ipc;
 pub mod launch;
 mod lifecycle;
@@ -132,9 +133,50 @@ async fn snapshot(app: tauri::AppHandle) -> Result<Snapshot, String> {
         .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+fn integrity_status(app: tauri::AppHandle) -> integrity::IntegrityStatus {
+    integrity::current_integrity(&app)
+}
+
+fn enforce_action_integrity_with_status(
+    status: &integrity::IntegrityStatus,
+    action: &Action,
+    is_currently_paused: bool,
+) -> Result<(), String> {
+    if !status.valid && integrity::action_blocked_for_tamper(action, is_currently_paused) {
+        return Err(status.summary.clone());
+    }
+    Ok(())
+}
+
+fn enforce_action_integrity(app: &tauri::AppHandle, action: &Action) -> Result<(), String> {
+    let status = if integrity::action_requires_fresh_integrity_check(action) {
+        integrity::refresh_app_integrity(app)
+    } else {
+        integrity::current_integrity(app)
+    };
+    if status.valid {
+        return Ok(());
+    }
+    let is_paused = if matches!(action, Action::TogglePower) {
+        let client = app.state::<IpcClient>();
+        client
+            .snapshot()
+            .or_else(|_| {
+                crate::cli::load_snapshot_readonly(&crate::cli::db_path(client.data_dir()))
+            })
+            .map(|snap| snap.preferences.paused)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    enforce_action_integrity_with_status(&status, action, is_paused)
+}
+
+#[tauri::command]
 async fn execute(action: Action, app: tauri::AppHandle) -> Result<Snapshot, String> {
     let app_for_task = app.clone();
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        enforce_action_integrity(&app_for_task, &action)?;
         app_for_task.state::<IpcClient>().execute(action)
     })
     .await
@@ -412,15 +454,304 @@ fn install_privileged_helper() -> Result<(), String> {
     }
     result
 }
+fn enforce_helper_uninstall_allowed(data_dir: &std::path::Path) -> Result<(), String> {
+    let check = crate::cli::uninstall_check_in_dir(data_dir);
+    if !check.allowed {
+        return Err(
+            "Cannot uninstall the blocking helper during an active strict focus session.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn uninstall_privileged_helper_core(
+    data_dir: &std::path::Path,
+    uninstall: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    enforce_helper_uninstall_allowed(data_dir)?;
+    uninstall()
+}
+
 #[tauri::command]
-fn uninstall_privileged_helper() -> Result<(), String> {
+fn uninstall_privileged_helper(app: tauri::AppHandle) -> Result<(), String> {
     log::info!("[COMMAND] uninstall_privileged_helper invoked");
-    let result = privileged_helper::uninstall_helper();
+    let data_dir = app.state::<IpcClient>().data_dir().to_path_buf();
+    let result = uninstall_privileged_helper_core(&data_dir, privileged_helper::uninstall_helper);
     match &result {
         Ok(()) => log::info!("[COMMAND] uninstall_privileged_helper succeeded"),
         Err(e) => log::error!("[COMMAND] uninstall_privileged_helper failed: {e}"),
     }
     result
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SessionControlGuards {
+    pub session_id: String,
+    pub committed: bool,
+    pub frozen: bool,
+    pub stuck: bool,
+    pub show_continue_without_extension: bool,
+    pub show_cancel_session: bool,
+    pub problem_text: Option<String>,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub can_end: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct SecurityGuards {
+    pub strict_live: bool,
+    pub strict_apps_locked: bool,
+    pub strict_sites_locked: bool,
+    pub strict_adult_locked: bool,
+    pub strict_lock_ids: Vec<String>,
+    pub locked_schedule_ids: Vec<String>,
+    pub session_controls: Option<SessionControlGuards>,
+    pub integrity_valid: bool,
+    pub integrity_summary: String,
+}
+
+fn is_live_session_status(status: &models::Status) -> bool {
+    matches!(
+        status,
+        models::Status::Running | models::Status::Paused | models::Status::Preparing
+    )
+}
+
+fn has_youtube_rules(focus: &crate::focus::FocusConfig) -> bool {
+    !focus.youtube_blocked_channels.is_empty()
+        || !focus.youtube_allowed_channels.is_empty()
+        || focus.youtube_study_mode
+        || focus.youtube_block_entertainment
+        || focus.youtube_allow_watch_later
+}
+
+fn session_needs_browser(focus: &crate::focus::FocusConfig) -> bool {
+    !focus.general_internet
+        || !focus.domains.is_empty()
+        || (focus.mode != crate::focus::Mode::Standard && !focus.browser_app.is_empty())
+        || !focus.attention.work_domains.is_empty()
+        || has_youtube_rules(focus)
+        || (focus.frozen.enabled && !focus.browser_app.is_empty())
+}
+
+fn schedule_locked_active(schedule: &crate::schedules::Schedule, now_ms: i64) -> bool {
+    if !(crate::schedules::locked_and_active(schedule, now_ms)
+        || crate::schedules::lock_gate_active(schedule, now_ms))
+    {
+        return false;
+    }
+    if schedule.lock_state.delay_for.as_deref() == Some("change")
+        && schedule
+            .lock_state
+            .delay_until_ms
+            .is_some_and(|until| until <= now_ms)
+    {
+        return false;
+    }
+    true
+}
+
+fn compute_session_controls(
+    session: &models::Session,
+    browser: Option<&crate::browser::BrowserStatus>,
+    now_ms: i64,
+    is_engine_down: bool,
+) -> SessionControlGuards {
+    let committed = session.focus.mode != crate::focus::Mode::Standard;
+    let frozen = session.focus.frozen.enabled;
+
+    let (stuck, show_continue_without_extension, show_cancel_session, problem_text) = if session
+        .status
+        != models::Status::Preparing
+    {
+        if !matches!(
+            session.status,
+            models::Status::Running | models::Status::Paused
+        ) {
+            (false, false, false, None)
+        } else {
+            let post_start_err = if is_engine_down {
+                "Background engine unavailable — blocking is paused or stuck. Cancel session to clear all blocks.".to_string()
+            } else {
+                session
+                    .preparing_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            if post_start_err.is_empty() {
+                (false, false, false, None)
+            } else {
+                (true, false, true, Some(post_start_err))
+            }
+        }
+    } else {
+        let full_duration_ms = u64::from(session.duration_minutes) * 60_000;
+        let zero_elapsed = session.started_at.is_none()
+            && session.focused_ms == 0
+            && session.remaining_ms >= full_duration_ms;
+        if !zero_elapsed && !is_engine_down {
+            (false, false, false, None)
+        } else {
+            let preparing_err = session
+                .preparing_error
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let browser_err = browser.map(|b| b.error.trim()).unwrap_or("");
+            let elapsed_preparing_ms = session
+                .preparing_since_ms
+                .map(|since| now_ms.saturating_sub(since));
+            let timed_out_preparing = elapsed_preparing_ms.is_none_or(|elapsed| elapsed >= 15_000);
+            let problem = if is_engine_down {
+                "Background engine unavailable — session cannot start.".to_string()
+            } else if !preparing_err.is_empty() {
+                preparing_err
+            } else if !browser_err.is_empty() {
+                format!("Extension acknowledgement not received: {browser_err}")
+            } else if timed_out_preparing {
+                "Session did not finish preparing within 15 seconds.".to_string()
+            } else {
+                String::new()
+            };
+            if problem.is_empty() {
+                (false, false, false, None)
+            } else {
+                let has_extension_features =
+                    has_youtube_rules(&session.focus) || session_needs_browser(&session.focus);
+                let was_connected_at_start = session.preparing_had_connected_browser;
+                let lower = problem.to_ascii_lowercase();
+                let non_extension_issue = is_engine_down
+                    || lower.contains("helper")
+                    || lower.contains("browser not detected")
+                    || lower.contains("website not detected")
+                    || lower.contains("dns")
+                    || lower.contains("permission")
+                    || lower.contains("background engine");
+                let browser_connected = browser.is_some_and(|b| b.connected);
+                let extension_unreachable = !browser_connected
+                    || !browser_err.is_empty()
+                    || lower.contains("extension acknowledgement not received")
+                    || lower.contains("extension");
+                let show_continue = zero_elapsed
+                    && has_extension_features
+                    && was_connected_at_start
+                    && !non_extension_issue
+                    && extension_unreachable;
+                (true, show_continue, true, Some(problem))
+            }
+        }
+    };
+
+    let can_pause =
+        session.status == models::Status::Running && session.allow_pause && !committed && !frozen;
+    let can_resume = session.status == models::Status::Paused;
+    let can_end =
+        is_live_session_status(&session.status) && !committed && !frozen && !show_cancel_session;
+
+    SessionControlGuards {
+        session_id: session.id.clone(),
+        committed,
+        frozen,
+        stuck,
+        show_continue_without_extension,
+        show_cancel_session,
+        problem_text,
+        can_pause,
+        can_resume,
+        can_end,
+    }
+}
+
+pub fn compute_security_guards(
+    snapshot: &Snapshot,
+    now_ms: i64,
+    is_engine_down: bool,
+) -> SecurityGuards {
+    let strict_live = snapshot
+        .sessions
+        .iter()
+        .any(|s| is_live_session_status(&s.status) && s.focus.mode == crate::focus::Mode::Strict);
+    let strict_apps_locked = snapshot.strict_apps.strict
+        && snapshot
+            .strict_apps
+            .ends_at_ms
+            .is_some_and(|ends_at| now_ms < ends_at);
+    let strict_sites_locked = snapshot.strict_sites.strict
+        && snapshot
+            .strict_sites
+            .ends_at_ms
+            .is_some_and(|ends_at| now_ms < ends_at);
+    let strict_adult_locked = snapshot.adult_block.strict;
+    let strict_lock_ids = snapshot
+        .app_locks
+        .iter()
+        .filter(|lock| {
+            crate::applocks::strict_active(lock, now_ms)
+                || match lock.kind {
+                    crate::allowances::TargetKind::App => strict_apps_locked,
+                    crate::allowances::TargetKind::Site => strict_sites_locked,
+                }
+        })
+        .map(|lock| lock.id.clone())
+        .collect();
+    let locked_schedule_ids = snapshot
+        .schedules
+        .iter()
+        .filter(|s| schedule_locked_active(s, now_ms))
+        .map(|s| s.id.clone())
+        .collect();
+    let session_controls = snapshot
+        .sessions
+        .iter()
+        .find(|s| is_live_session_status(&s.status))
+        .map(|session| {
+            compute_session_controls(session, snapshot.browser.as_ref(), now_ms, is_engine_down)
+        });
+
+    SecurityGuards {
+        strict_live,
+        strict_apps_locked,
+        strict_sites_locked,
+        strict_adult_locked,
+        strict_lock_ids,
+        locked_schedule_ids,
+        session_controls,
+        integrity_valid: true,
+        integrity_summary: String::new(),
+    }
+}
+
+#[tauri::command]
+async fn security_guards(
+    app: tauri::AppHandle,
+    is_engine_down: bool,
+) -> Result<SecurityGuards, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = app.state::<IpcClient>();
+        let snapshot = if is_engine_down {
+            let db_path = crate::cli::db_path(client.data_dir());
+            crate::cli::load_snapshot_readonly(&db_path).unwrap_or_default()
+        } else {
+            match client.snapshot() {
+                Ok(snap) => snap,
+                Err(_) => {
+                    let db_path = crate::cli::db_path(client.data_dir());
+                    crate::cli::load_snapshot_readonly(&db_path).unwrap_or_default()
+                }
+            }
+        };
+        let mut guards = compute_security_guards(&snapshot, crate::clock::now(), is_engine_down);
+        let integrity = integrity::current_integrity(&app);
+        guards.integrity_valid = integrity.valid;
+        guards.integrity_summary = integrity.summary;
+        Ok(guards)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 fn get_system_blocking_status() -> serde_json::Value {
@@ -1196,6 +1527,8 @@ pub fn run() {
         .setup(move |app| {
             let dir = setup_dir;
             app.manage(ManagedGuiLock(Mutex::new(Some(gui_lock))));
+            let initial_integrity = integrity::verify_app_integrity(app.handle());
+            app.manage(integrity::IntegrityState(Mutex::new(initial_integrity)));
             // Before anything else: a crash or force-quit must never leave
             // the previous run's blocks active. Runs even when the engine
             // is dead, and keeps them only for a live engine-owned session.
@@ -1425,6 +1758,14 @@ pub fn run() {
                     }
                 });
             }
+            let integrity_handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("preelock-integrity-timer".into())
+                .spawn(move || loop {
+                    std::thread::sleep(std::time::Duration::from_secs(15));
+                    let _ = integrity::refresh_app_integrity(&integrity_handle);
+                })
+                .map_err(std::io::Error::other)?;
             let handle = app.handle().clone();
             let mut tray_menu = initial_menu;
             std::thread::spawn(move || loop {
@@ -1547,6 +1888,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             snapshot,
+            security_guards,
+            integrity_status,
             execute,
             cancel_errored_session,
             block_attempts,
@@ -2132,5 +2475,199 @@ mod tests {
         assert_eq!(cp.orderly, crate::lifecycle::ending());
         assert!(cp.active_session.is_none());
         let _ = id;
+    }
+
+    #[test]
+    fn uninstall_privileged_helper_rejects_active_strict_and_allows_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        // Idle -> allowed
+        let mut called = false;
+        assert!(uninstall_privileged_helper_core(dir.path(), || {
+            called = true;
+            Ok(())
+        })
+        .is_ok());
+        assert!(called);
+
+        // Active strict session -> rejected without calling uninstall
+        {
+            let mut db = crate::database::Database::open(&db_path).unwrap();
+            let mut data = db.load().unwrap();
+            let session: models::Session = serde_json::from_value(serde_json::json!({
+                "id": "strict-1",
+                "title": "Strict",
+                "duration_minutes": 25,
+                "remaining_ms": 25 * 60_000,
+                "focused_ms": 0,
+                "allow_pause": false,
+                "status": "running",
+                "started_at": 1000,
+                "focus": { "mode": "strict" }
+            }))
+            .unwrap();
+            data.sessions.push(session);
+            db.save(&data).unwrap();
+        }
+        let mut called_during_strict = false;
+        let err = uninstall_privileged_helper_core(dir.path(), || {
+            called_during_strict = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(!called_during_strict);
+        assert!(err.contains("strict focus session"));
+    }
+
+    #[test]
+    fn compute_security_guards_matches_frontend_decisions() {
+        let now_ms = 1_700_000_000_000i64;
+        let mut snap = Snapshot {
+            strict_apps: models::StrictBlockState {
+                enabled: true,
+                strict: true,
+                ends_at_ms: Some(now_ms + 60_000),
+                activating_until_ms: None,
+                created_at_ms: now_ms - 1_000,
+            },
+            ..Default::default()
+        };
+        snap.adult_block.strict = true;
+        snap.app_locks.push(crate::applocks::AppLock {
+            id: "lock-app".into(),
+            title: "App".into(),
+            kind: crate::allowances::TargetKind::App,
+            target: "com.example.App".into(),
+            rule: crate::applocks::LockRule::Timed {
+                ends_at_ms: now_ms + 60_000,
+            },
+            enabled: true,
+            strict: false,
+            strict_until_ms: None,
+            created_at: now_ms - 1_000,
+        });
+        snap.app_locks.push(crate::applocks::AppLock {
+            id: "lock-site".into(),
+            title: "Site".into(),
+            kind: crate::allowances::TargetKind::Site,
+            target: "example.com".into(),
+            rule: crate::applocks::LockRule::Timed {
+                ends_at_ms: now_ms + 60_000,
+            },
+            enabled: true,
+            strict: true,
+            strict_until_ms: None,
+            created_at: now_ms - 1_000,
+        });
+        // A daily-limit strict block past its chosen duration no longer
+        // counts as strict in the guards, even though its block remains.
+        snap.app_locks.push(crate::applocks::AppLock {
+            id: "lock-expired".into(),
+            title: "Expired".into(),
+            kind: crate::allowances::TargetKind::Site,
+            target: "example.org".into(),
+            rule: crate::applocks::LockRule::DailyLimit { limit_ms: 60_000 },
+            enabled: true,
+            strict: true,
+            strict_until_ms: Some(now_ms - 1),
+            created_at: now_ms - 1_000,
+        });
+        snap.schedules.push(crate::schedules::Schedule {
+            id: "sched-locked".into(),
+            title: "Locked".into(),
+            days: vec![0, 1, 2, 3, 4, 5, 6],
+            start_time: "00:00".into(),
+            end_time: "23:59".into(),
+            focus: Default::default(),
+            lock_changes: true,
+            lock: Default::default(),
+            lock_state: Default::default(),
+            warning_fired: vec![],
+            had_connected_extension: false,
+            enabled: true,
+            created_at: now_ms - 1_000,
+        });
+        let prep_session: models::Session = serde_json::from_value(serde_json::json!({
+            "id": "s-prep",
+            "title": "Prep",
+            "duration_minutes": 25,
+            "remaining_ms": 25 * 60_000,
+            "focused_ms": 0,
+            "allow_pause": true,
+            "status": "preparing",
+            "focus": {
+                "mode": "strict",
+                "domains": ["example.com"]
+            },
+            "preparing_since_ms": now_ms - 20_000,
+            "preparing_had_connected_browser": true
+        }))
+        .unwrap();
+        snap.sessions.push(prep_session);
+
+        let guards = compute_security_guards(&snap, now_ms, false);
+        assert!(guards.strict_live);
+        assert!(guards.strict_apps_locked);
+        assert!(!guards.strict_sites_locked);
+        assert!(guards.strict_adult_locked);
+        assert_eq!(guards.strict_lock_ids, vec!["lock-app", "lock-site"]);
+        assert_eq!(guards.locked_schedule_ids, vec!["sched-locked"]);
+        let ctrl = guards.session_controls.unwrap();
+        assert_eq!(ctrl.session_id, "s-prep");
+        assert!(ctrl.committed);
+        assert!(ctrl.stuck);
+        assert!(ctrl.show_continue_without_extension);
+        assert!(ctrl.show_cancel_session);
+        assert!(!ctrl.can_pause);
+        assert!(!ctrl.can_end);
+
+        // Elapsed change delay unlocks schedule
+        snap.schedules[0].lock_state.delay_for = Some("change".into());
+        snap.schedules[0].lock_state.delay_until_ms = Some(now_ms);
+        let unlocked = compute_security_guards(&snap, now_ms, false);
+        assert!(unlocked.locked_schedule_ids.is_empty());
+    }
+
+    #[test]
+    fn enforce_action_integrity_blocks_new_sessions_and_blocks_keeps_escape_paths() {
+        let tampered = integrity::IntegrityStatus::from_violations(
+            vec!["modified:browser-extension/worker.js".into()],
+            1_000,
+        );
+        assert!(!tampered.valid);
+        let err = enforce_action_integrity_with_status(
+            &tampered,
+            &Action::StartSession { id: "s1".into() },
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err, integrity::TAMPER_SUMMARY);
+        assert!(enforce_action_integrity_with_status(
+            &tampered,
+            &Action::CreateAppLock {
+                title: "Ex".into(),
+                kind: crate::allowances::TargetKind::Site,
+                target: "example.com".into(),
+                rule: crate::applocks::AppLockRuleInput::Timed { minutes: 10 },
+            },
+            false,
+        )
+        .is_err());
+        assert!(enforce_action_integrity_with_status(
+            &tampered,
+            &Action::EndSession {
+                id: "s1".into(),
+                password: None,
+                challenge_answer: None,
+            },
+            false,
+        )
+        .is_ok());
+        assert!(enforce_action_integrity_with_status(
+            &tampered,
+            &Action::SetPower { enabled: false },
+            false,
+        )
+        .is_ok());
     }
 }

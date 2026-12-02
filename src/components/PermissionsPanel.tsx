@@ -19,10 +19,10 @@ export function PermissionsPanel() {
   const [lockedDialog, setLockedDialog] = useState(false);
   const [status, setStatus] = useState<SettingsInfo>({});
   // Browser connection management is locked while a strict focus
-  // session is live; the backend enforces the same lock, so this is
-  // only the visible half (see `reset_pairing` and the bridge
-  // connection lock in the Rust backend).
-  const strictLive = hasLiveStrictSession(useAppStore((s) => s.data));
+  // session is live; the backend evaluates and enforces the lock.
+  const data = useAppStore((s) => s.data);
+  const guards = useAppStore((s) => s.securityGuards);
+  const strictLive = guards ? guards.strict_live : hasLiveStrictSession(data);
   const isEngineDown = useAppStore((s) => s.isEngineDown);
   const [permissions, setPermissions] = useState(false);
   const [dnsConsent, setDnsConsent] = useState<boolean | null>(null);

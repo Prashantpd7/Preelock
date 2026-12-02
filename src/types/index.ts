@@ -42,6 +42,9 @@ export interface Session {
   preparing_had_connected_browser?: boolean;
   /** True when the user chose "Continue without extension" from `preparing`. */
   extension_bypassed?: boolean;
+  /** True when the browser extension was connected when this scheduled or
+   *  one-shot session was created. */
+  had_connected_extension?: boolean;
   /** Schedule that auto-created this session, if any. */
   schedule_id?: string | null;
   /** How this session was created: instant focus session,
@@ -129,6 +132,8 @@ export interface Schedule {
   lock?: LockConfig;
   /** Live step 10 lock state (challenge, pending delay). */
   lock_state?: LockState;
+  /** True when the browser extension was connected at creation. */
+  had_connected_extension?: boolean;
   created_at: number;
 }
 /** One-shot start timer (step 6): one future start, no recurrence.
@@ -143,6 +148,8 @@ export interface OneShot {
   allow_pause: boolean;
   focus: FocusConfig;
   fire_at_ms: number;
+  /** True when the browser extension was connected at creation. */
+  had_connected_extension?: boolean;
   created_at: number;
 }
 /** Time allowance (step 8): a daily/weekly budget for one site or
@@ -182,6 +189,11 @@ export interface AppLock {
   rule: AppLockRule;
   enabled: boolean;
   strict?: boolean;
+  /** Strict-block expiry (epoch ms). Timed strict blocks and older
+   *  records have none; daily-limit strict blocks use the chosen
+   *  7/14/21/28-day duration. After it passes the block stays on
+   *  but Strict block can be enabled again. */
+  strict_until_ms?: number | null;
   created_at: number;
 }
 /** How an app lock blocks, as stored in the snapshot. */
@@ -346,7 +358,7 @@ export type Action =
       rule: AppLockRuleInput;
     }
   | { type: 'delete_app_lock'; id: string }
-  | { type: 'set_app_lock_strict'; id: string }
+  | { type: 'set_app_lock_strict'; id: string; days?: number }
   | {
       type: 'start_strict_block';
       target: 'apps' | 'sites' | 'adult';
@@ -738,4 +750,36 @@ export interface AttentionTracking {
     corrected_ms: number;
     correction_note: string;
   }[];
+}
+
+export interface SessionControlGuards {
+  session_id: string;
+  committed: boolean;
+  frozen: boolean;
+  stuck: boolean;
+  show_continue_without_extension: boolean;
+  show_cancel_session: boolean;
+  problem_text: string | null;
+  can_pause: boolean;
+  can_resume: boolean;
+  can_end: boolean;
+}
+
+export interface IntegrityStatus {
+  valid: boolean;
+  summary: string;
+  violations: string[];
+  checked_at_ms: number;
+}
+
+export interface SecurityGuards {
+  strict_live: boolean;
+  strict_apps_locked: boolean;
+  strict_sites_locked: boolean;
+  strict_adult_locked: boolean;
+  strict_lock_ids: string[];
+  locked_schedule_ids: string[];
+  session_controls: SessionControlGuards | null;
+  integrity_valid?: boolean;
+  integrity_summary?: string;
 }

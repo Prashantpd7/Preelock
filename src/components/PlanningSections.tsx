@@ -95,11 +95,15 @@ export function PlanningSections({
   const [schedEditingId, setSchedEditingId] = useState<string | null>(null);
   const [schedFormOpen, setSchedFormOpen] = useState(false);
   const [schedProblem, setSchedProblem] = useState('');
+  const guards = useAppStore((s) => s.securityGuards);
+  const lockedScheduleIds = guards ? new Set(guards.locked_schedule_ids) : null;
   const editingSchedule = schedEditingId
     ? schedules.find((s) => s.id === schedEditingId)
     : undefined;
   const editingLockedActive = editingSchedule
-    ? isScheduleLockedActive(editingSchedule)
+    ? lockedScheduleIds
+      ? lockedScheduleIds.has(editingSchedule.id)
+      : isScheduleLockedActive(editingSchedule)
     : false;
   // One-shot start timers (step 6): the list and form live on the
   // Dashboard, refreshing through the same snapshot.
@@ -347,7 +351,9 @@ export function PlanningSections({
             <div className="session-list">
               {visibleSchedules.map((s) => {
                 const active = isScheduleActive(s);
-                const lockedActive = isScheduleLockedActive(s);
+                const lockedActive = lockedScheduleIds
+                  ? lockedScheduleIds.has(s.id)
+                  : isScheduleLockedActive(s);
                 const schedLockText = lockLabel(s.lock);
                 const hasStep10Gate =
                   !!s.lock &&

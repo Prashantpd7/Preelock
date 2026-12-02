@@ -220,6 +220,7 @@ mod tests {
             preparing_error: None,
             preparing_had_connected_browser: false,
             extension_bypassed: false,
+            had_connected_extension: false,
         };
         one.report.distracting_ms = 60_000;
         let (productive, distracted, total, completed) = sessions_summary(&[one]);

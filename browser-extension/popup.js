@@ -375,6 +375,7 @@ const websiteControlInputs = new Map();
 const distractingSiteInputs = new Map();
 const distractingGroupRefs = new Map();
 let wsWriteQueue = Promise.resolve();
+let wsPendingWrites = 0;
 let customRefs = null;
 let distractingRefs = null;
 
@@ -400,14 +401,21 @@ function persistWebsiteControls(nextControls) {
     customWebsites: [...currentWebsiteControls.customWebsites],
     distractingWebsites: [...currentWebsiteControls.distractingWebsites],
   };
-  wsWriteQueue = wsWriteQueue.then(async () => {
-    await chrome.storage.local.set({ [WEBSITE_CONTROLS_KEY]: snapshot });
-    try {
-      await chrome.runtime.sendMessage({ type: 'reconcile_website_controls' });
-    } catch {
-      // storage.onChanged in worker also reconciles if SW wakes up later.
-    }
-  });
+  wsPendingWrites++;
+  wsWriteQueue = wsWriteQueue
+    .then(async () => {
+      await chrome.storage.local.set({ [WEBSITE_CONTROLS_KEY]: snapshot });
+      try {
+        await chrome.runtime.sendMessage({
+          type: 'reconcile_website_controls',
+        });
+      } catch {
+        // storage.onChanged in worker also reconciles if SW wakes up later.
+      }
+    })
+    .finally(() => {
+      wsPendingWrites--;
+    });
   return wsWriteQueue;
 }
 
@@ -872,30 +880,29 @@ const ytGroupInputs = new Map();
 const ytGroupRefs = new Map();
 let ytRefs = null;
 let ytWriteQueue = Promise.resolve();
+let ytPendingWrites = 0;
 
 function persistYoutubeControls(nextControls) {
+  if (!ytControlsApi) return Promise.resolve();
   currentYtControls = ytControlsApi.normalizeYoutubeControls(nextControls);
   syncYoutubeControlsUi(currentYtControls);
   const snapshot = ytControlsApi.normalizeYoutubeControls(currentYtControls);
-  ytWriteQueue = ytWriteQueue.then(async () => {
-    await chrome.storage.local.set({ [ytControlsApi.STORAGE_KEY]: snapshot });
-  });
+  ytPendingWrites++;
+  ytWriteQueue = ytWriteQueue
+    .then(async () => {
+      await chrome.storage.local.set({ [ytControlsApi.STORAGE_KEY]: snapshot });
+    })
+    .finally(() => {
+      ytPendingWrites--;
+    });
   return ytWriteQueue;
 }
 
 function updateYoutubeControl(path, checked) {
   if (!ytControlsApi) return Promise.resolve();
-  currentYtControls = ytControlsApi.setControlValue(
-    currentYtControls,
-    path,
-    checked,
+  return persistYoutubeControls(
+    ytControlsApi.setControlValue(currentYtControls, path, checked),
   );
-  syncYoutubeControlsUi(currentYtControls);
-  const snapshot = ytControlsApi.normalizeYoutubeControls(currentYtControls);
-  ytWriteQueue = ytWriteQueue.then(async () => {
-    await chrome.storage.local.set({ [ytControlsApi.STORAGE_KEY]: snapshot });
-  });
-  return ytWriteQueue;
 }
 
 function updateYoutubeEnabled(checked) {
@@ -907,12 +914,7 @@ function updateYoutubeEnabled(checked) {
 
 function resetYoutubeControls() {
   if (!ytControlsApi) return Promise.resolve();
-  const clean = ytControlsApi.normalizeYoutubeControls(null);
-  syncYoutubeControlsUi(clean);
-  ytWriteQueue = ytWriteQueue.then(async () => {
-    await chrome.storage.local.set({ [ytControlsApi.STORAGE_KEY]: clean });
-  });
-  return ytWriteQueue;
+  return persistYoutubeControls(null);
 }
 
 function registerYtControlInput(path, input) {
@@ -1166,10 +1168,14 @@ async function initControls() {
 if (chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
-    if (ytControlsApi && changes[ytControlsApi.STORAGE_KEY]) {
+    if (
+      ytControlsApi &&
+      changes[ytControlsApi.STORAGE_KEY] &&
+      ytPendingWrites === 0
+    ) {
       syncYoutubeControlsUi(changes[ytControlsApi.STORAGE_KEY].newValue);
     }
-    if (changes[WEBSITE_CONTROLS_KEY]) {
+    if (changes[WEBSITE_CONTROLS_KEY] && wsPendingWrites === 0) {
       syncWebsiteControlsUi(changes[WEBSITE_CONTROLS_KEY].newValue);
     }
   });

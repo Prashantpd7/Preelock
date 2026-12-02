@@ -38,7 +38,10 @@ export function useUpdater(hasActiveSession = false, snapshotReady = true) {
   const checkInFlight = useRef(false);
   const bypassedVersionRef = useRef<string | null>(null);
 
-  const mandatory = isMandatoryUpdate(pendingUpdate);
+  const mandatory =
+    desktop && pendingUpdate?.mandatory !== undefined
+      ? Boolean(pendingUpdate.mandatory)
+      : isMandatoryUpdate(pendingUpdate);
   const bypassedOnError = Boolean(
     pendingUpdate && bypassedVersion === pendingUpdate.version,
   );
