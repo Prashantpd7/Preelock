@@ -39,7 +39,7 @@ export function PermissionsPanel() {
   } | null>(null);
 
   useEffect(() => {
-    if (desktop && !isEngineDown) {
+    if (desktop) {
       if (typeof api.getDnsConsent === 'function') {
         void api
           .getDnsConsent()
@@ -298,10 +298,16 @@ export function PermissionsPanel() {
                 disabled={!desktop || busy || strictLive}
                 onClick={async () => {
                   setBusy(true);
+                  setHelperError('');
                   try {
                     await api.flushSystemBlocks();
                     const s = await api.getSystemBlockingStatus();
                     setSystemBlockingStatus(s);
+                    await useAppStore.getState().refresh();
+                  } catch (e) {
+                    const msg = e instanceof Error ? e.message : String(e);
+                    setHelperError(msg);
+                    setNotice(msg);
                   } finally {
                     setBusy(false);
                   }

@@ -146,6 +146,79 @@ async fn execute(action: Action, app: tauri::AppHandle) -> Result<Snapshot, Stri
     Ok(snapshot)
 }
 
+fn cancel_session_when_engine_down(
+    data_dir: &std::path::Path,
+    id: &str,
+) -> Result<Snapshot, String> {
+    let path = crate::cli::db_path(data_dir);
+    let mut db = crate::database::Database::open(&path)?;
+    let mut data = db.load()?;
+    let now = crate::clock::now();
+    let s = data
+        .sessions
+        .iter_mut()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "Session not found.".to_string())?;
+    if matches!(
+        s.status,
+        models::Status::Running | models::Status::Paused | models::Status::Preparing
+    ) {
+        s.status = models::Status::Ended;
+        s.ended_at = Some(now);
+        s.deadline_ms = None;
+        s.grace_until_ms = None;
+        s.preparing_since_ms = None;
+        s.preparing_error = None;
+        s.preparing_had_connected_browser = false;
+        s.extension_bypassed = false;
+        s.browser_fail_closed = false;
+        crate::rewards::clear(s);
+        crate::locks::clear_state(&mut s.lock_state);
+        s.report.enforcement = "Cancelled after background engine error".into();
+        s.report.active_app.clear();
+        s.report.camera_status = "off".into();
+        s.report.event(
+            now,
+            "cancelled_on_error",
+            "Session cancelled because background engine was unavailable.",
+        );
+        db.save(&data)?;
+        let _ = crate::lifecycle::write_session_checkpoint(
+            &path.with_extension("lifecycle.json"),
+            crate::lifecycle::current_boot_id(),
+            crate::lifecycle::ending(),
+            None,
+        );
+    }
+    clear_session_blocks_from_store(data_dir)?;
+    Ok(data)
+}
+
+#[tauri::command]
+async fn cancel_errored_session(id: String, app: tauri::AppHandle) -> Result<Snapshot, String> {
+    let app_for_task = app.clone();
+    let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        let client = app_for_task.state::<IpcClient>();
+        if client
+            .ping_with_timeout(std::time::Duration::from_millis(1500))
+            .is_ok()
+        {
+            return client.execute(Action::EndSession {
+                id,
+                password: None,
+                challenge_answer: None,
+            });
+        }
+        let dir = client.data_dir().to_path_buf();
+        crate::background::stop_background(&dir);
+        cancel_session_when_engine_down(&dir, &id)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    sync_login_for_sessions(&app);
+    Ok(snapshot)
+}
+
 pub(crate) fn login_registration_decision(app: &tauri::AppHandle) -> bool {
     let user_pref = app
         .path()
@@ -353,18 +426,184 @@ fn uninstall_privileged_helper() -> Result<(), String> {
 fn get_system_blocking_status() -> serde_json::Value {
     privileged_helper::get_system_blocking_status()
 }
+fn surviving_non_session_blocks_in_store(data_dir: &std::path::Path) -> (Vec<String>, bool) {
+    let db_path = crate::cli::db_path(data_dir);
+    let Ok(snapshot) = crate::cli::load_snapshot_readonly(&db_path) else {
+        return (Vec::new(), false);
+    };
+    if snapshot.preferences.paused {
+        return (Vec::new(), false);
+    }
+    let now = crate::clock::now();
+    let day_ms = crate::screen_time::local_day_start_ms(now);
+    let mut domains = crate::allowances::exhausted_site_rules(&snapshot.allowances, now);
+    domains.extend(crate::applocks::locked_site_rules(
+        &snapshot.app_locks,
+        &snapshot.screen_time_usage,
+        day_ms,
+        now,
+    ));
+    let mut normalized: Vec<String> = domains
+        .into_iter()
+        .map(|d| crate::dns_proxy::normalize_domain(&d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    (normalized, snapshot.adult_block.enabled)
+}
+
+fn clear_session_blocks_from_store(data_dir: &std::path::Path) -> Result<(), String> {
+    let (surviving_app_locks, surviving_adult) = surviving_non_session_blocks_in_store(data_dir);
+    if surviving_app_locks.is_empty() && !surviving_adult {
+        #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+        let _ = crate::dns_proxy::handle_policy_update(None);
+    }
+    privileged_helper::clear_session_blocks_preserving(&surviving_app_locks, surviving_adult)
+}
+
+fn flush_system_blocks_core(data_dir: &std::path::Path) -> Result<(), String> {
+    log::info!("[COMMAND] flush_system_blocks invoked (session-only)");
+    let client = IpcClient::new(data_dir);
+    let engine_alive = client
+        .ping_with_timeout(std::time::Duration::from_millis(1000))
+        .is_ok();
+    let live_session = active_session_for_quit(data_dir);
+    if engine_alive && live_session {
+        return Err(
+            "A focus session is currently active. End the session instead of flushing blocks."
+                .into(),
+        );
+    }
+    if live_session {
+        mark_sessions_completed(data_dir, None);
+        let db_path = crate::cli::db_path(data_dir);
+        let _ = crate::lifecycle::write_session_checkpoint(
+            &db_path.with_extension("lifecycle.json"),
+            crate::lifecycle::current_boot_id(),
+            crate::lifecycle::ending(),
+            None,
+        );
+    }
+    clear_session_blocks_from_store(data_dir)
+}
+
 #[tauri::command]
-fn flush_system_blocks() -> Result<(), String> {
-    log::info!("[COMMAND] flush_system_blocks invoked");
-    privileged_helper::flush_all_blocks()
+async fn flush_system_blocks(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<IpcClient>().data_dir().to_path_buf();
+        flush_system_blocks_core(&dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Engine-free escape for a wedged background engine: end every live
+/// session through the direct-store path (the same write the watchdog and
+/// the startup safety net use), drop the recovery checkpoint so nothing can
+/// "expect a resume", then clear ONLY the `"session"` owner's OS blocks
+/// (timed app locks and adult blocking survive). No IPC — this is what
+/// the engine-down banner escape buttons call, and it must work with no
+/// engine at all.
+fn cancel_stuck_session_core(data_dir: &std::path::Path) -> Result<(), String> {
+    log::info!("[COMMAND] cancel_stuck_session invoked");
+    mark_sessions_completed(data_dir, None);
+    let db_path = crate::cli::db_path(data_dir);
+    let _ = crate::lifecycle::write_session_checkpoint(
+        &db_path.with_extension("lifecycle.json"),
+        crate::lifecycle::current_boot_id(),
+        crate::lifecycle::ending(),
+        None,
+    );
+    clear_session_blocks_from_store(data_dir)
 }
 #[tauri::command]
-fn restart_background_engine() -> Result<(), String> {
+async fn cancel_stuck_session(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<IpcClient>().data_dir().to_path_buf();
+        cancel_stuck_session_core(&dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+fn prepare_store_for_clean_restart(data_dir: &std::path::Path) {
+    if quit_store_state(data_dir) == QuitStoreState::StuckPhantom {
+        mark_sessions_completed(data_dir, None);
+        let db_path = crate::cli::db_path(data_dir);
+        let _ = crate::lifecycle::write_session_checkpoint(
+            &db_path.with_extension("lifecycle.json"),
+            crate::lifecycle::current_boot_id(),
+            crate::lifecycle::ending(),
+            None,
+        );
+        let _ = clear_session_blocks_from_store(data_dir);
+    }
+}
+
+#[tauri::command]
+async fn restart_background_engine(app: tauri::AppHandle) -> Result<(), String> {
     log::info!("[COMMAND] restart_background_engine invoked by user");
-    let dir = std::env::var_os("PREELOCK_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| background::data_dir().unwrap_or_default());
-    background::manual_restart_background(&dir)
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<IpcClient>().data_dir().to_path_buf();
+        prepare_store_for_clean_restart(&dir);
+        background::manual_restart_background(&dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn turn_preelock_off_core(data_dir: &std::path::Path) -> Result<(models::Snapshot, bool), String> {
+    let client = IpcClient::new(data_dir);
+    if let Ok(snap) = client.execute_with_timeout(
+        Action::SetPower { enabled: false },
+        std::time::Duration::from_secs(4),
+    ) {
+        return Ok((snap, false));
+    }
+
+    log::warn!("[COMMAND] turn_preelock_off: engine unresponsive/slow; applying fallback off");
+    if !cfg!(test) {
+        background::stop_background(data_dir);
+    }
+
+    // Compute surviving non-session blocks BEFORE flipping preferences.paused = true,
+    // so active timed app locks and adult blocking survive the session-only clear.
+    let (surviving_app_locks, surviving_adult) = surviving_non_session_blocks_in_store(data_dir);
+    let db_path = crate::cli::db_path(data_dir);
+    let mut db = crate::database::Database::open(&db_path)?;
+    let mut data = db.load()?;
+    data.preferences.paused = true;
+    db.save(&data)?;
+
+    if surviving_app_locks.is_empty() && !surviving_adult {
+        #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+        let _ = crate::dns_proxy::handle_policy_update(None);
+    }
+    privileged_helper::clear_session_blocks_preserving(&surviving_app_locks, surviving_adult)?;
+    Ok((data, true))
+}
+
+#[tauri::command]
+async fn turn_preelock_off(app: tauri::AppHandle) -> Result<models::Snapshot, String> {
+    log::info!("[COMMAND] turn_preelock_off invoked by user");
+    let app_for_notice = app.clone();
+    let (snapshot, used_fallback) = tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.state::<IpcClient>().data_dir().to_path_buf();
+        turn_preelock_off_core(&dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if used_fallback {
+        show_in_window(
+            &app_for_notice,
+            "Preelock turned off",
+            "Background engine did not respond in time; session blocks were cleared directly.",
+        );
+    } else {
+        show_in_window(&app_for_notice, "Preelock turned off", "Blocking paused.");
+    }
+    Ok(snapshot)
 }
 fn show_window(app: &tauri::AppHandle) {
     log::info!("lifecycle event=window_show");
@@ -455,8 +694,9 @@ fn blocked_quit(app: &tauri::AppHandle) {
 }
 
 /// Marks live sessions completed directly in SQLite (best effort). Used by
-/// the watchdog and the startup safety net when the engine cannot be
-/// reached, so a dead engine can never resurrect a finished session.
+/// the watchdog, the startup safety net, and the engine-down escape command
+/// when the engine cannot be reached, so a dead engine can never resurrect
+/// a finished session.
 fn mark_sessions_completed(data_dir: &std::path::Path, only: Option<&str>) {
     let path = crate::cli::db_path(data_dir);
     let Ok(mut db) = crate::database::Database::open(&path) else {
@@ -520,6 +760,10 @@ fn has_enforced_system_blocks_in_store(data_dir: &std::path::Path) -> bool {
 fn startup_safety_net(data_dir: &std::path::Path) {
     let client = IpcClient::new(data_dir);
     let db_path = crate::cli::db_path(data_dir);
+    let now_secs = (crate::clock::now() / 1000).max(0) as u64;
+    if let Err(error) = crate::windows_hosts::sweep_expired_hosts_section(now_secs) {
+        log::warn!("[SAFETY_NET] Expired Windows hosts lease sweep failed: {error}");
+    }
     let live_from_store = crate::cli::load_snapshot_readonly(&db_path)
         .map(|snapshot| {
             !snapshot.preferences.paused
@@ -540,14 +784,17 @@ fn startup_safety_net(data_dir: &std::path::Path) {
                 })
         });
 
-    let mut engine_alive =
-        client.ping().is_ok() || crate::background::engine_process_alive(data_dir);
+    // Liveness is a ping that succeeds — nothing else. Holding the engine
+    // lock is NOT liveness: a wedged engine would veto its own cleanup on
+    // every launch, which is exactly how the 2026-11 "Background engine
+    // unavailable" phantom-session trap kept its blocks forever.
+    let mut engine_alive = client.ping().is_ok();
     if !engine_alive && live_from_store {
-        // Give a just-started engine a moment to take its lock before
-        // declaring the stored session orphaned.
+        // Give a just-started engine a moment to come up and answer ping
+        // before declaring the stored session orphaned.
         for _ in 0..15 {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            if client.ping().is_ok() || crate::background::engine_process_alive(data_dir) {
+            if client.ping().is_ok() {
                 engine_alive = true;
                 break;
             }
@@ -603,37 +850,78 @@ fn startup_safety_net(data_dir: &std::path::Path) {
     }
 }
 
-fn active_session_for_quit(data_dir: &std::path::Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitStoreState {
+    Idle,
+    StuckPhantom,
+    HealthyActive,
+}
+
+fn is_stuck_phantom_session(session: &models::Session) -> bool {
+    session.status == models::Status::Preparing
+        || (matches!(
+            session.status,
+            models::Status::Running | models::Status::Paused
+        ) && (session.preparing_error.is_some() || session.started_at.is_none()))
+}
+
+fn quit_store_state(data_dir: &std::path::Path) -> QuitStoreState {
     let db_path = crate::cli::db_path(data_dir);
     match crate::cli::load_snapshot_readonly(&db_path) {
         Ok(snapshot) => {
-            return !snapshot.preferences.paused
-                && snapshot.sessions.iter().any(|session| {
+            if snapshot.preferences.paused {
+                return QuitStoreState::Idle;
+            }
+            let live: Vec<&models::Session> = snapshot
+                .sessions
+                .iter()
+                .filter(|session| {
                     matches!(
                         session.status,
                         models::Status::Running
                             | models::Status::Paused
                             | models::Status::Preparing
                     )
-                });
+                })
+                .collect();
+            if live.is_empty() {
+                return QuitStoreState::Idle;
+            }
+            if live.iter().all(|s| is_stuck_phantom_session(s)) {
+                return QuitStoreState::StuckPhantom;
+            }
+            return QuitStoreState::HealthyActive;
         }
         Err(error) => {
             log::warn!("Could not read session state while evaluating GUI quit: {error}");
         }
     }
 
-    crate::lifecycle::read_checkpoint(&db_path.with_extension("lifecycle.json"))
+    match crate::lifecycle::read_checkpoint(&db_path.with_extension("lifecycle.json"))
         .and_then(|checkpoint| checkpoint.active_session)
-        .is_some_and(|session| {
-            matches!(session.status.as_str(), "running" | "paused" | "preparing")
-        })
+    {
+        Some(session) if session.status == "preparing" => QuitStoreState::StuckPhantom,
+        Some(session) if matches!(session.status.as_str(), "running" | "paused") => {
+            QuitStoreState::HealthyActive
+        }
+        _ => QuitStoreState::Idle,
+    }
+}
+
+fn active_session_for_quit(data_dir: &std::path::Path) -> bool {
+    quit_store_state(data_dir) != QuitStoreState::Idle
 }
 
 /// Authoritative UI Quit handler (Cmd+Q / Dock Quit / Tray Quit / Alt+F4 /
 /// the macOS `applicationShouldTerminate:` guard).
 ///
 /// Anti-bypass rule (`crate::quit::quit_action`): quitting the window while
-/// a session is live refuses the quit and shows the window.
+/// a healthy session is live refuses the quit and shows the window.
+///
+/// When the engine is down AND every live session in the store is a stuck or
+/// phantom one (`Preparing` with no timer, or failed to start), quit is
+/// allowed and cleans up ONLY the `"session"` owner — timed app locks and
+/// adult blocking remain enforced.
 ///
 /// When no session is live, quitting exits ONLY the thin GUI process:
 /// `--background` stays running so scheduled sessions, "Start once at"
@@ -650,16 +938,22 @@ fn quit(app: &tauri::AppHandle) {
         // open (that looked identical to "the app won't close", and pushed
         // users to Force Quit). Falls back to the read-only store/checkpoint
         // when the engine cannot answer — a force-quit background engine must
-        // not turn Cmd+Q into a bypass.
-        let has_active = match client.ping_for_quit() {
-            Ok(info) => info.has_active,
-            Err(_) => active_session_for_quit(&dir),
+        // not turn Cmd+Q into a bypass for a healthy session, while a stuck
+        // phantom session must not trap the user.
+        let ping_result = client.ping_for_quit();
+        let (has_active, stuck_phantom_when_engine_down) = match &ping_result {
+            Ok(info) => (info.has_active, false),
+            Err(_) => match quit_store_state(&dir) {
+                QuitStoreState::HealthyActive => (true, false),
+                QuitStoreState::StuckPhantom => (false, true),
+                QuitStoreState::Idle => (false, false),
+            },
         };
         if crate::quit::quit_action(has_active) == crate::quit::QuitAction::RefuseAndShowWindow {
             // Refuse the quit: nothing exits, nothing is released, and the
             // session keeps its remaining time and blocks. If the engine
             // died, bring it back first so enforcement is not lost.
-            if client.ping_for_quit().is_err() {
+            if ping_result.is_err() {
                 if let Err(error) = background::ensure_running(&dir) {
                     log::warn!("[QUIT] Could not restart the background engine: {error}");
                 }
@@ -670,10 +964,29 @@ fn quit(app: &tauri::AppHandle) {
             blocked_quit(&app);
             return;
         }
+        if stuck_phantom_when_engine_down {
+            log::warn!(
+                "[QUIT] Engine is down with only a stuck/phantom session; ending it, clearing session blocks only, and allowing quit."
+            );
+            crate::background::stop_background(&dir);
+            mark_sessions_completed(&dir, None);
+            let db_path = crate::cli::db_path(&dir);
+            let _ = crate::lifecycle::write_session_checkpoint(
+                &db_path.with_extension("lifecycle.json"),
+                crate::lifecycle::current_boot_id(),
+                crate::lifecycle::ending(),
+                None,
+            );
+            if let Err(error) = clear_session_blocks_from_store(&dir) {
+                log::warn!("[QUIT] Session block cleanup incomplete: {error}");
+            }
+            disconnect_ui(&app);
+            return;
+        }
         // Keep `--background` running across GUI quits so scheduled sessions,
         // one-shot timers, app/website locks, adult blocking, and Screen Time
         // remain active until completion.
-        if client.ping_for_quit().is_err() {
+        if ping_result.is_err() {
             if let Err(error) = background::ensure_running(&dir) {
                 log::warn!("[QUIT] Could not ensure background engine is running: {error}");
             }
@@ -681,15 +994,17 @@ fn quit(app: &tauri::AppHandle) {
         if client.ping_for_quit().is_ok() {
             client.ui_exiting_for_quit();
             background::clear_desktop_heartbeat(&dir);
-        } else if !background::engine_process_alive(&dir)
-            && !has_enforced_system_blocks_in_store(&dir)
-        {
-            match crate::privileged_helper::unblock_everything("quit") {
-                Ok(()) => log::info!("[QUIT] All Preelock blocks removed before exit."),
-                Err(error) => log::warn!("[QUIT] Block cleanup incomplete: {error}"),
+        } else if !background::engine_process_alive(&dir) {
+            match clear_session_blocks_from_store(&dir) {
+                Ok(()) => log::info!(
+                    "[QUIT] Session blocks cleared before exit (standalone locks preserved)."
+                ),
+                Err(error) => log::warn!("[QUIT] Session block cleanup incomplete: {error}"),
             }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            crate::dns_proxy::cleanup_at_exit();
+            if !has_enforced_system_blocks_in_store(&dir) {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                crate::dns_proxy::cleanup_at_exit();
+            }
         }
         disconnect_ui(&app);
     });
@@ -1015,12 +1330,11 @@ pub fn run() {
             }
 
             tray.build(app)?;
-            // Watchdog state: the live session's id and deadline, kept
-            // fresh by the snapshot loop below. A dedicated thread checks
-            // it against the LOCAL clock, so a hung engine (which makes
-            // every snapshot time out) can never prevent the session from
-            // ending on time.
-            let watchdog_state: std::sync::Arc<Mutex<Option<(String, i64)>>> = Default::default();
+            // Watchdog state: the live session's id, deadline, and whether it
+            // requires a dead/wedged engine check before firing (`Preparing`
+            // or an attention session before its first focused tick).
+            let watchdog_state: std::sync::Arc<Mutex<Option<(String, i64, bool)>>> =
+                Default::default();
             let watchdog_dir = dir.clone();
             {
                 let state = watchdog_state.clone();
@@ -1042,35 +1356,56 @@ pub fn run() {
                                 if let Ok(snapshot) = crate::cli::load_snapshot_readonly(&db_path)
                                 {
                                     current = crate::tray::live_session(&snapshot)
-                                        .filter(|session| session.status == models::Status::Running)
+                                        .filter(|session| {
+                                            matches!(
+                                                session.status,
+                                                models::Status::Running
+                                                    | models::Status::Preparing
+                                            )
+                                        })
                                         .and_then(|session| {
-                                            crate::tray::session_end_ms(session)
-                                                .map(|deadline| (session.id.clone(), deadline))
+                                            crate::tray::session_end_ms(session).map(|deadline| {
+                                                let require_engine_down = session.status
+                                                    == models::Status::Preparing
+                                                    || (session.focus.attention.enabled
+                                                        && session.deadline_ms.is_none());
+                                                (session.id.clone(), deadline, require_engine_down)
+                                            })
                                         });
                                 }
                             }
                         } else {
                             ticks_since_store_read = 0;
                         }
-                        let Some((id, deadline)) = current else {
+                        let Some((id, deadline, require_engine_down)) = current else {
                             fired = None;
                             continue;
                         };
                         if crate::clock::now() > deadline + 2_000
                             && fired.as_deref() != Some(id.as_str())
                         {
+                            // A live responsive engine owns `Preparing` (15 s
+                            // Continue/Cancel UX) and unfocused attention
+                            // sessions — only fire the watchdog when the
+                            // engine is unresponsive or a real wall-clock
+                            // deadline expired.
+                            if require_engine_down
+                                && client
+                                    .ping_with_timeout(std::time::Duration::from_millis(1000))
+                                    .is_ok()
+                            {
+                                continue;
+                            }
                             log::warn!(
-                                "[WATCHDOG] Session {id} passed its end time; lifting its blocks without waiting for the engine."
+                                "[WATCHDOG] Session {id} passed its end time; lifting session blocks without waiting for the engine."
                             );
                             fired = Some(id.clone());
-                            match crate::privileged_helper::unblock_everything(
-                                "session watchdog",
-                            ) {
+                            match clear_session_blocks_from_store(&watchdog_dir) {
                                 Ok(()) => log::warn!(
-                                    "[WATCHDOG] Session {id} expired; blocks removed and verified."
+                                    "[WATCHDOG] Session {id} expired; session blocks removed and verified."
                                 ),
                                 Err(error) => {
-                                    log::error!("[WATCHDOG] Direct unblock failed: {error}")
+                                    log::error!("[WATCHDOG] Session unblock failed: {error}")
                                 }
                             }
                             mark_sessions_completed(&watchdog_dir, Some(&id));
@@ -1103,10 +1438,19 @@ pub fn run() {
                 // It does the clock check on its own thread, so this
                 // only has to publish the current session.
                 match crate::tray::live_session(&data)
-                    .filter(|session| session.status == models::Status::Running)
+                    .filter(|session| {
+                        matches!(
+                            session.status,
+                            models::Status::Running | models::Status::Preparing
+                        )
+                    })
                     .and_then(|session| {
-                        crate::tray::session_end_ms(session)
-                            .map(|deadline| (session.id.clone(), deadline))
+                        crate::tray::session_end_ms(session).map(|deadline| {
+                            let require_engine_down = session.status == models::Status::Preparing
+                                || (session.focus.attention.enabled
+                                    && session.deadline_ms.is_none());
+                            (session.id.clone(), deadline, require_engine_down)
+                        })
                     })
                 {
                     Some(live) => {
@@ -1204,6 +1548,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             execute,
+            cancel_errored_session,
             block_attempts,
             export_statistics,
             delete_statistics,
@@ -1226,7 +1571,9 @@ pub fn run() {
             uninstall_privileged_helper,
             get_system_blocking_status,
             flush_system_blocks,
+            cancel_stuck_session,
             restart_background_engine,
+            turn_preelock_off,
             updater::check_for_update,
             updater::install_and_relaunch_update,
             updater::notify_update_available,
@@ -1257,11 +1604,11 @@ pub fn run() {
                         .try_state::<IpcClient>()
                         .and_then(|c| c.ping_for_quit().ok().map(|p| p.has_active_strict))
                         .unwrap_or_else(|| {
-                            active_session_for_quit(
-                                &app.try_state::<IpcClient>()
-                                    .map(|c| c.data_dir().to_path_buf())
-                                    .unwrap_or_default(),
-                            )
+                            let dir = app
+                                .try_state::<IpcClient>()
+                                .map(|c| c.data_dir().to_path_buf())
+                                .unwrap_or_default();
+                            quit_store_state(&dir) == QuitStoreState::HealthyActive
                         });
                     if has_strict {
                         blocked_quit(app);
@@ -1362,6 +1709,97 @@ mod tests {
             "a shutdown checkpoint must keep the live session for the engine to resume"
         );
         assert_eq!(snapshot.sessions[0].remaining_ms, 25 * 60_000);
+    }
+
+    #[test]
+    fn safety_net_no_longer_vetoes_cleanup_for_a_lock_holding_unresponsive_engine() {
+        // Regression: the 2026-11 "Background engine unavailable" trap.
+        // A wedged engine still holds its lock file, and the old
+        // `ping().is_ok() || engine_process_alive()` clause let that count
+        // as alive — so the safety net skipped its own cleanup on every
+        // launch and the phantom session's blocks were re-applied forever.
+        // Liveness is now a ping that succeeds, nothing else.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+        let created = engine
+            .execute(Action::CreateSession {
+                title: "Wedged".into(),
+                minutes: 25,
+                allow_pause: true,
+                focus: crate::focus::FocusConfig::default(),
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let id = created.sessions[0].id.clone();
+        engine.execute(Action::StartSession { id }).unwrap();
+        drop(engine);
+        // Simulate the wedged `--background` process: it still owns the OS
+        // lock on background.lock (the state the removed
+        // `|| engine_process_alive()` clause counted as alive) but never
+        // answers the IPC ping, which is what the net now checks.
+        let wedge_lock = std::fs::File::create(dir.path().join("background.lock")).unwrap();
+        fs2::FileExt::try_lock_exclusive(&wedge_lock).unwrap();
+        assert!(crate::background::engine_process_alive(dir.path()));
+        // Adult blocking keeps the net past its session cleanup and returns
+        // before any real helper/hosts work, which a test must not touch.
+        {
+            let mut db = crate::database::Database::open(&db_path).unwrap();
+            let mut data = db.load().unwrap();
+            data.adult_block.enabled = true;
+            db.save(&data).unwrap();
+        }
+
+        startup_safety_net(dir.path());
+
+        let snapshot = crate::cli::load_snapshot_readonly(&db_path).unwrap();
+        assert_eq!(
+            snapshot.sessions[0].status,
+            models::Status::Completed,
+            "a lock-holder that never answers ping must not veto its own cleanup"
+        );
+    }
+
+    #[test]
+    fn cancel_stuck_session_ends_live_sessions_and_clears_the_resume_checkpoint() {
+        // The engine-down escape hatch runs entirely in the GUI process:
+        // no IPC, no helper round-trip (flush is cfg(test)-skipped here);
+        // it only rewrites the store and the lifecycle checkpoint so the
+        // phantom session can never resume or veto cleanup.
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        {
+            let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+            let created = engine
+                .execute(Action::CreateSession {
+                    title: "Phantom".into(),
+                    minutes: 25,
+                    allow_pause: true,
+                    focus: crate::focus::FocusConfig::default(),
+                    lock: Default::default(),
+                    lock_password: None,
+                })
+                .unwrap();
+            let id = created.sessions[0].id.clone();
+            engine.execute(Action::StartSession { id }).unwrap();
+        }
+        // The engine checkpointed the live session as expecting recovery.
+        assert!(
+            crate::lifecycle::read_checkpoint(&db_path.with_extension("lifecycle.json"))
+                .and_then(|c| c.active_session)
+                .is_some()
+        );
+
+        cancel_stuck_session_core(dir.path()).unwrap();
+
+        let snapshot = crate::cli::load_snapshot_readonly(&db_path).unwrap();
+        assert_eq!(snapshot.sessions[0].status, models::Status::Completed);
+        assert!(
+            crate::lifecycle::read_checkpoint(&db_path.with_extension("lifecycle.json"))
+                .and_then(|c| c.active_session)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1496,5 +1934,203 @@ mod tests {
             })
             .unwrap();
         assert!(has_enforced_system_blocks_in_store(dir.path()));
+    }
+
+    #[test]
+    fn cancel_session_when_engine_down_ends_strict_session_in_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+        let snap = engine
+            .execute(Action::CreateSession {
+                title: "Strict Work".into(),
+                minutes: 25,
+                allow_pause: false,
+                focus: crate::focus::FocusConfig {
+                    mode: crate::focus::Mode::Strict,
+                    apps: vec!["com.apple.TextEdit".into()],
+                    domains: vec!["github.com".into()],
+                    browser_app: "com.google.Chrome".into(),
+                    ..Default::default()
+                },
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let id = snap.sessions[0].id.clone();
+        engine
+            .execute(Action::StartSession { id: id.clone() })
+            .unwrap();
+        drop(engine);
+
+        let updated = cancel_session_when_engine_down(dir.path(), &id).unwrap();
+        assert_eq!(updated.sessions[0].status, models::Status::Ended);
+        assert!(updated.sessions[0].ended_at.is_some());
+        assert!(updated.sessions[0].preparing_error.is_none());
+        assert!(!active_session_for_quit(dir.path()));
+    }
+
+    #[test]
+    fn escape_paths_clear_only_session_owner_and_preserve_app_locks_and_adult_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        {
+            let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+            engine
+                .execute(Action::CreateAppLock {
+                    title: "Timed Reddit Lock".into(),
+                    kind: crate::allowances::TargetKind::Site,
+                    target: "reddit.com".into(),
+                    rule: crate::applocks::AppLockRuleInput::Timed { minutes: 30 },
+                })
+                .unwrap();
+            engine
+                .execute(Action::SetAdultBlock {
+                    enabled: true,
+                    strict: false,
+                    minutes: None,
+                })
+                .unwrap();
+            let created = engine
+                .execute(Action::CreateSession {
+                    title: "Phantom".into(),
+                    minutes: 25,
+                    allow_pause: true,
+                    focus: crate::focus::FocusConfig::default(),
+                    lock: Default::default(),
+                    lock_password: None,
+                })
+                .unwrap();
+            let id = created.sessions[0].id.clone();
+            engine.execute(Action::StartSession { id }).unwrap();
+        }
+
+        // 1. cancel_stuck_session_core must never call unblock_everything and must
+        //    preserve timed app locks + adult block.
+        crate::privileged_helper::reset_test_clear_tracking();
+        cancel_stuck_session_core(dir.path()).unwrap();
+        let (unblocks, session_clears) = crate::privileged_helper::take_test_clear_tracking();
+        assert_eq!(unblocks, 0);
+        assert_eq!(session_clears, vec![(vec!["reddit.com".to_string()], true)]);
+        assert!(has_enforced_system_blocks_in_store(dir.path()));
+
+        // 2. Re-create a live session and test cancel_session_when_engine_down.
+        let session2 = {
+            let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+            let created = engine
+                .execute(Action::CreateSession {
+                    title: "Phantom 2".into(),
+                    minutes: 25,
+                    allow_pause: true,
+                    focus: crate::focus::FocusConfig::default(),
+                    lock: Default::default(),
+                    lock_password: None,
+                })
+                .unwrap();
+            let id = created.sessions[1].id.clone();
+            engine
+                .execute(Action::StartSession { id: id.clone() })
+                .unwrap();
+            id
+        };
+        crate::privileged_helper::reset_test_clear_tracking();
+        let updated = cancel_session_when_engine_down(dir.path(), &session2).unwrap();
+        assert_eq!(updated.sessions[1].status, models::Status::Ended);
+        let (unblocks, session_clears) = crate::privileged_helper::take_test_clear_tracking();
+        assert_eq!(unblocks, 0);
+        assert_eq!(session_clears, vec![(vec!["reddit.com".to_string()], true)]);
+
+        // 3. flush_system_blocks_core when engine is down must also end stuck session
+        //    and preserve timed app locks + adult block.
+        {
+            let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+            let created = engine
+                .execute(Action::CreateSession {
+                    title: "Phantom 3".into(),
+                    minutes: 25,
+                    allow_pause: true,
+                    focus: crate::focus::FocusConfig::default(),
+                    lock: Default::default(),
+                    lock_password: None,
+                })
+                .unwrap();
+            let id = created.sessions[2].id.clone();
+            engine.execute(Action::StartSession { id }).unwrap();
+        }
+        crate::privileged_helper::reset_test_clear_tracking();
+        flush_system_blocks_core(dir.path()).unwrap();
+        let (unblocks, session_clears) = crate::privileged_helper::take_test_clear_tracking();
+        assert_eq!(unblocks, 0);
+        assert_eq!(session_clears, vec![(vec!["reddit.com".to_string()], true)]);
+        let snapshot = crate::cli::load_snapshot_readonly(&db_path).unwrap();
+        assert_eq!(snapshot.sessions[2].status, models::Status::Completed);
+        assert!(has_enforced_system_blocks_in_store(dir.path()));
+
+        // 4. turn_preelock_off_core fallback sets paused=true, clears only session
+        //    blocks, and preserves timed app locks + adult block.
+        crate::privileged_helper::reset_test_clear_tracking();
+        let (off_snap, used_fallback) = turn_preelock_off_core(dir.path()).unwrap();
+        assert!(used_fallback);
+        assert!(off_snap.preferences.paused);
+        let (unblocks, session_clears) = crate::privileged_helper::take_test_clear_tracking();
+        assert_eq!(unblocks, 0);
+        assert_eq!(session_clears, vec![(vec!["reddit.com".to_string()], true)]);
+    }
+
+    #[test]
+    fn quit_allows_stuck_phantom_sessions_when_engine_down_but_refuses_healthy_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = crate::cli::db_path(dir.path());
+        // 1. Healthy Running session -> HealthyActive (refuses quit).
+        let id = {
+            let mut engine = crate::engine::Engine::open(&db_path).unwrap();
+            let created = engine
+                .execute(Action::CreateSession {
+                    title: "Healthy".into(),
+                    minutes: 25,
+                    allow_pause: true,
+                    focus: crate::focus::FocusConfig::default(),
+                    lock: Default::default(),
+                    lock_password: None,
+                })
+                .unwrap();
+            let id = created.sessions[0].id.clone();
+            engine
+                .execute(Action::StartSession { id: id.clone() })
+                .unwrap();
+            id
+        };
+        assert_eq!(quit_store_state(dir.path()), QuitStoreState::HealthyActive);
+
+        // 2. Preparing session (no timer started) -> StuckPhantom (allows quit).
+        {
+            let mut db = crate::database::Database::open(&db_path).unwrap();
+            let mut data = db.load().unwrap();
+            data.sessions[0].status = models::Status::Preparing;
+            data.sessions[0].started_at = None;
+            db.save(&data).unwrap();
+        }
+        assert_eq!(quit_store_state(dir.path()), QuitStoreState::StuckPhantom);
+
+        // 3. Running session with preparing_error / failed-to-start -> StuckPhantom.
+        {
+            let mut db = crate::database::Database::open(&db_path).unwrap();
+            let mut data = db.load().unwrap();
+            data.sessions[0].status = models::Status::Running;
+            data.sessions[0].preparing_error = Some("Failed to start".into());
+            db.save(&data).unwrap();
+        }
+        assert_eq!(quit_store_state(dir.path()), QuitStoreState::StuckPhantom);
+
+        // 4. prepare_store_for_clean_restart clears StuckPhantom and writes ending checkpoint.
+        prepare_store_for_clean_restart(dir.path());
+        assert_eq!(quit_store_state(dir.path()), QuitStoreState::Idle);
+        let after = crate::cli::load_snapshot_readonly(&db_path).unwrap();
+        assert_eq!(after.sessions[0].status, models::Status::Completed);
+        let cp = crate::lifecycle::read_checkpoint(&db_path.with_extension("lifecycle.json"))
+            .expect("ending checkpoint written");
+        assert_eq!(cp.orderly, crate::lifecycle::ending());
+        assert!(cp.active_session.is_none());
+        let _ = id;
     }
 }

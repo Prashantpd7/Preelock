@@ -43,6 +43,7 @@ vi.mock('../services/api', () => ({
     resetPairing: vi.fn(),
     snapshot: vi.fn(),
     execute: vi.fn(),
+    cancelErroredSession: vi.fn(),
     openSetup: vi.fn(),
     requestCamera: vi.fn(),
     blockAttempts: vi.fn(),
@@ -123,6 +124,7 @@ function setData(data: Partial<Snapshot>) {
     },
     loading: false,
     error: null,
+    isEngineDown: false,
     busy: false,
   });
 }
@@ -1212,5 +1214,321 @@ describe('AppLayout global banner', () => {
       screen.queryByRole('button', { name: /Active session/ }),
     ).not.toBeInTheDocument();
     unmount();
+  });
+});
+
+describe('stuck preparing escape buttons', () => {
+  const stuckPreparingSession = (
+    overrides: Partial<Session> = {},
+    focusOverrides: Partial<FocusConfig> = {},
+  ) =>
+    makeSession(
+      {
+        status: 'preparing',
+        started_at: null,
+        deadline_ms: null,
+        duration_minutes: 25,
+        remaining_ms: 25 * 60_000,
+        focused_ms: 0,
+        preparing_had_connected_browser: true,
+        preparing_error:
+          'Extension acknowledgement not received: browser extension disconnected.',
+        ...overrides,
+      },
+      {
+        mode: 'strict',
+        domains: ['github.com'],
+        youtube_block_entertainment: true,
+        browser_app: 'com.google.chrome',
+        ...focusOverrides,
+      },
+    );
+
+  it('shows both buttons in preparing with zero elapsed and extension-only error, and keeps them visible continuously', () => {
+    vi.useFakeTimers();
+    try {
+      setData({
+        sessions: [stuckPreparingSession()],
+        browser: { ...baseSetup.browser, connected: false },
+      });
+      renderBanner();
+
+      expect(
+        screen.getByRole('button', { name: 'Continue without extension' }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Cancel session' }),
+      ).toBeInTheDocument();
+
+      // Stays visible continuously while still stuck at full duration.
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+      expect(
+        screen.getByRole('button', { name: 'Continue without extension' }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Cancel session' }),
+      ).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows Continue without extension ONLY when extension features exist, extension was connected at start, and problem is extension-only', () => {
+    // 1. Not connected when session started -> Cancel only
+    setData({
+      sessions: [
+        stuckPreparingSession({ preparing_had_connected_browser: false }),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    const { unmount } = renderBanner();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Cancel session' }),
+    ).toBeInTheDocument();
+    unmount();
+
+    // 2. Helper / website / browser detection problem -> Cancel only
+    setData({
+      sessions: [
+        stuckPreparingSession({
+          preparing_error: 'Helper service unavailable to apply rules.',
+        }),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    const r2 = renderBanner();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Cancel session' }),
+    ).toBeInTheDocument();
+    r2.unmount();
+
+    // 3. No extension-dependent features -> Cancel only
+    setData({
+      sessions: [
+        stuckPreparingSession(
+          {},
+          {
+            mode: 'standard',
+            domains: [],
+            general_internet: true,
+            youtube_block_entertainment: false,
+            browser_app: '',
+          },
+        ),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    renderBanner();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Cancel session' }),
+    ).toBeInTheDocument();
+  });
+
+  it('never shows escape buttons for clean starts, normal focus waiting, or mid-session extension disconnect', () => {
+    // 1. Clean start (running, timer ticking)
+    setData({
+      sessions: [
+        makeSession(
+          {
+            status: 'running',
+            started_at: Date.now(),
+            deadline_ms: Date.now() + 60_000,
+          },
+          { domains: ['github.com'], youtube_block_entertainment: true },
+        ),
+      ],
+      browser: { ...baseSetup.browser, connected: true },
+    });
+    const r1 = renderBanner();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Cancel session' }),
+    ).not.toBeInTheDocument();
+    r1.unmount();
+
+    // 2. Normal "waiting for focus" (running, attention UNKNOWN, no error)
+    setData({
+      sessions: [
+        makeSession({
+          status: 'running',
+          started_at: Date.now() - 5000,
+          attention: {
+            state: 'UNKNOWN',
+            reason: 'Open one of your work websites to start the timer.',
+            elapsed_ms: 0,
+            distracted_ms: 0,
+            absent_ms: 0,
+            unknown_ms: 5000,
+            corrected_ms: 0,
+            intervals: [],
+          },
+        }),
+      ],
+    });
+    const r2 = renderBanner();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Cancel session' }),
+    ).not.toBeInTheDocument();
+    r2.unmount();
+
+    // 3. Mid-session extension disconnect: keeps existing YouTube reconnect flow, no escape buttons
+    setData({
+      sessions: [
+        makeSession(
+          { status: 'running', started_at: Date.now() - 10_000 },
+          { domains: ['github.com'], youtube_block_entertainment: true },
+        ),
+      ],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    renderBanner();
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Cancel session' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Connect browser to use YouTube' }),
+    ).toBeInTheDocument();
+  });
+
+  it('disappears within 3-5 seconds once automatic recovery starts the timer', () => {
+    vi.useFakeTimers();
+    try {
+      const stuck = stuckPreparingSession();
+      setData({
+        sessions: [stuck],
+        browser: { ...baseSetup.browser, connected: false },
+      });
+      renderBanner();
+      expect(
+        screen.getByRole('button', { name: 'Continue without extension' }),
+      ).toBeInTheDocument();
+
+      act(() => {
+        useAppStore.setState((s) => ({
+          data: {
+            ...s.data,
+            browser: {
+              ...baseSetup.browser,
+              connected: true,
+              applied_id: stuck.id,
+            },
+            sessions: [
+              {
+                ...stuck,
+                status: 'running',
+                started_at: Date.now(),
+                deadline_ms: Date.now() + 25 * 60_000,
+                preparing_error: null,
+                preparing_since_ms: null,
+              },
+            ],
+          },
+        }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(4_000);
+      });
+      expect(
+        screen.queryByRole('button', { name: 'Continue without extension' }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', { name: 'Cancel session' }),
+      ).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('executes continue_without_extension and end_session when clicked', async () => {
+    const user = userEvent.setup();
+    const stuck = stuckPreparingSession();
+    const execute = vi.fn().mockResolvedValue(true);
+    setData({
+      sessions: [stuck],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    useAppStore.setState({ execute });
+    renderBanner();
+
+    await user.click(
+      screen.getByRole('button', { name: 'Continue without extension' }),
+    );
+    expect(execute).toHaveBeenCalledWith({
+      type: 'continue_without_extension',
+      id: stuck.id,
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Cancel session' }));
+    expect(execute).toHaveBeenCalledWith({
+      type: 'end_session',
+      id: stuck.id,
+    });
+  });
+
+  it('shows ONLY Cancel session after start when background engine is down and calls cancelErroredSession', async () => {
+    const user = userEvent.setup();
+    const runningStrict = makeSession(
+      {
+        status: 'running',
+        started_at: Date.now() - 10_000,
+        deadline_ms: Date.now() + 20 * 60_000,
+      },
+      {
+        mode: 'strict',
+        domains: ['instagram.com'],
+        youtube_block_entertainment: true,
+        browser_app: 'com.google.chrome',
+      },
+    );
+    const cancelErroredSession = vi.fn().mockResolvedValue(true);
+    setData({
+      sessions: [runningStrict],
+      browser: { ...baseSetup.browser, connected: true },
+    });
+    useAppStore.setState({ isEngineDown: true, cancelErroredSession });
+    renderBanner();
+
+    expect(
+      screen.queryByRole('button', { name: 'Continue without extension' }),
+    ).not.toBeInTheDocument();
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel session' });
+    expect(cancelBtn).toBeInTheDocument();
+
+    await user.click(cancelBtn);
+    expect(cancelErroredSession).toHaveBeenCalledWith(runningStrict.id);
+  });
+
+  it('shows Cancel session when Preparing exceeds 15 seconds even if preparing_error is null', () => {
+    const timedOut = stuckPreparingSession({
+      preparing_error: null,
+      preparing_since_ms: Date.now() - 16_000,
+    });
+    setData({
+      sessions: [timedOut],
+      browser: { ...baseSetup.browser, connected: false },
+    });
+    renderBanner();
+    expect(
+      screen.getByRole('button', { name: 'Cancel session' }),
+    ).toBeInTheDocument();
   });
 });

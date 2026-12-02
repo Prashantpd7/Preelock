@@ -401,6 +401,7 @@ struct State {
     /// request is refused, and only while the flag is set.
     connection_locked: bool,
     adult_block_enabled: bool,
+    paused: bool,
     paired_browsers: HashSet<String>,
 }
 impl State {
@@ -972,7 +973,12 @@ impl Bridge {
                 } else {
                     String::new()
                 };
-                let adult_block_enabled = state.adult_block_enabled;
+                let paused = state.paused;
+                let adult_block_enabled = if paused {
+                    false
+                } else {
+                    state.adult_block_enabled
+                };
                 let policy = state
                     .policy
                     .clone()
@@ -988,7 +994,8 @@ impl Bridge {
                     serde_json::json!({
                         "policy": policy,
                         "test_id": test_id,
-                        "adult_block_enabled": adult_block_enabled
+                        "adult_block_enabled": adult_block_enabled,
+                        "paused": paused
                     })
                     .to_string(),
                 );
@@ -1077,6 +1084,15 @@ impl Bridge {
         c.applied_id = id.into();
         c.error.clear();
     }
+    #[cfg(test)]
+    pub fn set_error(&self, client: &str, browser: &str, error: &str) {
+        let mut s = self.state.lock().unwrap();
+        let c = s.clients.entry(client.into()).or_default();
+        c.browser = browser.into();
+        c.ext_v = EXTENSION_VERSION;
+        c.last_seen = clock::continuous_ms().max(1);
+        c.error = error.into();
+    }
     /// Test helper: set the activity report (domain + focus) a heartbeat
     /// would have stored for this client.
     #[cfg(test)]
@@ -1140,6 +1156,15 @@ impl Bridge {
             .lock()
             .map(|s| s.adult_block_enabled)
             .unwrap_or(false)
+    }
+    pub fn set_paused(&self, paused: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.paused = paused;
+        }
+    }
+    #[cfg(test)]
+    pub fn is_paused(&self) -> bool {
+        self.state.lock().map(|s| s.paused).unwrap_or(false)
     }
     pub fn set_screen_time_tracking(&self, enabled: bool) {
         if let Ok(mut state) = self.state.lock() {

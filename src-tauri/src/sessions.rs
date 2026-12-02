@@ -298,6 +298,10 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                 complete_notified: false,
                 inactivity_notified: false,
                 break_notified: false,
+                preparing_since_ms: None,
+                preparing_error: None,
+                preparing_had_connected_browser: false,
+                extension_bypassed: false,
             });
         }
         // Reject the old IPC command as well as removing its UI. Keep the
@@ -944,6 +948,10 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
             // break notification from its previous run either (its
             // Pomodoro state is reset to a fresh Focus phase below).
             s.break_notified = false;
+            s.preparing_since_ms = None;
+            s.preparing_error = None;
+            s.preparing_had_connected_browser = false;
+            s.extension_bypassed = false;
             s.status = Status::Ready;
             s.started_at = None;
             s.ended_at = None;
@@ -1023,6 +1031,33 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
                 .ok_or("Session not found.")?;
             crate::locks::cancel_delay(&mut s.lock_state)?;
         }
+        Action::ContinueWithoutExtension { id } => {
+            let s = data
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or("Session not found.")?;
+            if s.status != Status::Preparing {
+                return Err("This session is not waiting for the browser extension.".into());
+            }
+            s.status = Status::Running;
+            s.started_at.get_or_insert(now);
+            s.deadline_ms = if s.focus.attention.enabled {
+                None
+            } else {
+                Some(now.saturating_add(s.remaining_ms.min(i64::MAX as u64) as i64))
+            };
+            s.preparing_since_ms = None;
+            s.preparing_error = None;
+            s.preparing_had_connected_browser = false;
+            s.extension_bypassed = true;
+            s.report.enforcement = "Native blocking active (without extension)".into();
+            s.report.event(
+                now,
+                "continued_without_extension",
+                "Started session without browser extension; native OS blocking active.",
+            );
+        }
         action => {
             let (id, target, expected, proofs) = match action {
                 Action::StartSession { id } => (id, Status::Running, Some(Status::Ready), None),
@@ -1074,11 +1109,21 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
             // first, then delete, during grace).
             let ending_in_grace = target == Status::Ended
                 && crate::notifications::grace_active(s.grace_until_ms, now);
+            let canceling_errored_session = target == Status::Ended
+                && matches!(
+                    s.status,
+                    Status::Preparing | Status::Running | Status::Paused
+                )
+                && (s.preparing_error.is_some()
+                    || (s.status == Status::Preparing
+                        && s.preparing_since_ms
+                            .is_none_or(|since| now.saturating_sub(since) >= 15_000)));
+            let free_end = ending_in_grace || canceling_errored_session;
             // Time-range lock (step 5): while a locked schedule's
             // window is active, its session cannot be ended early
             // (or paused, which would suspend the block). Manual
             // sessions are unaffected: they have no schedule_id.
-            if matches!(target, Status::Paused | Status::Ended) && !ending_in_grace {
+            if matches!(target, Status::Paused | Status::Ended) && !free_end {
                 if let Some(schedule_id) = &s.schedule_id {
                     let locked = data.schedules.iter().any(|schedule| {
                         &schedule.id == schedule_id
@@ -1110,7 +1155,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
             // There is no emergency unlock: only natural expiry
             // (timer, or schedule window end) lifts a frozen lock.
             if matches!(target, Status::Paused | Status::Ended)
-                && !ending_in_grace
+                && !free_end
                 && matches!(
                     s.status,
                     Status::Running | Status::Paused | Status::Preparing
@@ -1135,7 +1180,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
             // its pending request as part of this successful
             // action and the commit persists it.
             if let Some((password, challenge_answer, for_action, verb)) = proofs {
-                if !ending_in_grace
+                if !free_end
                     && matches!(
                         s.status,
                         Status::Running | Status::Paused | Status::Preparing
@@ -1155,7 +1200,7 @@ pub fn apply(data: &mut Snapshot, action: Action, now: i64) -> Result<(), String
             }
             if s.focus.mode != crate::focus::Mode::Standard
                 && s.status != Status::Ready
-                && !ending_in_grace
+                && !free_end
                 && matches!(target, Status::Paused | Status::Ended)
             {
                 return Err(
@@ -2845,5 +2890,59 @@ mod tests {
 
         apply(&mut d, Action::SetPower { enabled: true }, now).unwrap();
         assert!(!d.preferences.paused);
+    }
+
+    #[test]
+    fn stuck_preparing_session_past_timeout_ends_without_lock_gates() {
+        let mut d = Snapshot::default();
+        let now = 1_700_000_000_000;
+        apply(
+            &mut d,
+            Action::CreateSession {
+                title: "Locked Prep".into(),
+                minutes: 25,
+                allow_pause: false,
+                focus: crate::focus::FocusConfig {
+                    mode: crate::focus::Mode::Strict,
+                    apps: vec!["com.apple.TextEdit".into()],
+                    ..Default::default()
+                },
+                lock: crate::locks::LockConfig::default(),
+                lock_password: Some("secret".into()),
+            },
+            now,
+        )
+        .unwrap();
+        let id = d.sessions[0].id.clone();
+
+        // Simulate a session stuck in Preparing past 15 s without preparing_error set.
+        d.sessions[0].status = Status::Preparing;
+        d.sessions[0].preparing_since_ms = Some(now);
+        d.sessions[0].preparing_error = None;
+
+        // While within the first 15 s, strict password still refuses early end.
+        assert!(apply(
+            &mut d,
+            Action::EndSession {
+                id: id.clone(),
+                password: None,
+                challenge_answer: None,
+            },
+            now + 5_000,
+        )
+        .is_err());
+
+        // Past 15 s in Preparing, the stuck session can be ended freely.
+        apply(
+            &mut d,
+            Action::EndSession {
+                id,
+                password: None,
+                challenge_answer: None,
+            },
+            now + 15_000,
+        )
+        .unwrap();
+        assert_eq!(d.sessions[0].status, Status::Ended);
     }
 }

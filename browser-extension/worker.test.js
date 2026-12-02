@@ -78,10 +78,17 @@ beforeEach(() => {
     windows: { getLastFocused: async () => ({ id: 1, focused: true }) },
     tabs: {
       onUpdated: event(),
+      reload: vi.fn(async () => {}),
       update: vi.fn(async () => {}),
+      goBack: vi.fn(async () => {}),
+      discard: vi.fn(async () => {}),
       query: async () => [
         { url: 'https://example.com/private/path?secret=never-send' },
       ],
+    },
+    scripting: {
+      executeScript: vi.fn(async () => []),
+      insertCSS: vi.fn(async () => {}),
     },
     declarativeNetRequest: {
       getSessionRules: async () => rules,
@@ -1250,4 +1257,248 @@ it('redirects only the blocked website tab (Instagram) without closing tabs or a
   onUpdated(5, {}); // no url change (e.g. typing or autocomplete query without navigation)
   await send({ type: 'sync' });
   expect(chrome.tabs.update).not.toHaveBeenCalled();
+});
+
+it('enforces custom websites in Website Controls via dynamic rules and tab replacement without affecting other tabs', async () => {
+  local = {
+    websiteControls: {
+      blockCustomWebsites: true,
+      customWebsites: ['reddit.com', 'twitch.tv'],
+      blockDistractingWebsites: false,
+      blockAdultWebsites: false,
+    },
+  };
+  chrome.tabs.query = async () => [
+    { id: 101, url: 'https://old.reddit.com/r/all' },
+    { id: 102, url: 'https://github.com/preelock' },
+  ];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => response(null)),
+  );
+  await import('./worker.js');
+  await send({ type: 'reconcile_website_controls' });
+
+  const customRule = dynamicRules.find((r) => r.id === 100002);
+  expect(customRule).toBeDefined();
+  expect(customRule.priority).toBe(6);
+  expect(customRule.condition.requestDomains).toEqual([
+    'reddit.com',
+    'twitch.tv',
+  ]);
+  expect(chrome.tabs.update).toHaveBeenCalledTimes(1);
+  expect(chrome.tabs.update).toHaveBeenCalledWith(101, {
+    url: 'chrome-extension://test-extension/blocked.html?h=old.reddit.com&k=website_custom',
+  });
+
+  chrome.tabs.update.mockClear();
+  const onUpdated = chrome.tabs.onUpdated.addListener.mock.calls[0][0];
+  onUpdated(103, { url: 'https://www.twitch.tv/directory' });
+  await send({ type: 'sync' });
+  expect(chrome.tabs.update).toHaveBeenCalledWith(103, {
+    url: 'chrome-extension://test-extension/blocked.html?h=www.twitch.tv&k=website_custom',
+  });
+
+  // Turning off blockCustomWebsites removes rule 100002 while keeping customWebsites saved.
+  await chrome.storage.local.set({
+    websiteControls: {
+      blockCustomWebsites: false,
+      customWebsites: ['reddit.com', 'twitch.tv'],
+      blockDistractingWebsites: false,
+      blockAdultWebsites: false,
+    },
+  });
+  await send({ type: 'reconcile_website_controls' });
+  expect(dynamicRules.some((r) => r.id === 100002)).toBe(false);
+});
+
+it('pre-validates regex rules with isRegexSupported, logs unsupported ones, and still acknowledges', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const isRegexSupported = vi.fn(async ({ regex }) => {
+    if (regex.includes('google\\.co\\.in')) {
+      return { isSupported: false, reason: 'memoryLimitExceeded' };
+    }
+    return { isSupported: true };
+  });
+  chrome.declarativeNetRequest.isRegexSupported = isRegexSupported;
+
+  const request = vi.fn(async () => response(policy()));
+  vi.stubGlobal('fetch', request);
+  await import('./worker.js');
+  await send({ type: 'sync' });
+
+  expect(isRegexSupported).toHaveBeenCalled();
+  expect(rules.some((r) => r.id === 6)).toBe(false);
+  expect(rules.length).toBeGreaterThan(10);
+  expect(session.applied_id).toBe('test-session');
+  expect(session.error).toBe('');
+  const ackBody = JSON.parse(request.mock.calls.at(-1)[1].body);
+  expect(ackBody.applied_id).toBe('test-session');
+  expect(warn).toHaveBeenCalledWith(
+    expect.stringContaining('Session rule id 6'),
+  );
+  expect(warn).toHaveBeenCalledWith(
+    expect.stringContaining('memoryLimitExceeded'),
+  );
+
+  // Subsequent sync for the same policy skips re-installing the skipped rule.
+  isRegexSupported.mockClear();
+  await send({ type: 'sync' });
+  expect(isRegexSupported).not.toHaveBeenCalled();
+  warn.mockRestore();
+});
+
+it('falls back to installing valid rules and sends acknowledgement when updateSessionRules rejects a bad rule', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const baseUpdate = chrome.declarativeNetRequest.updateSessionRules;
+  chrome.declarativeNetRequest.updateSessionRules = vi.fn(
+    async ({ removeRuleIds = [], addRules = [] }) => {
+      if (addRules.some((r) => r.id === 6)) {
+        throw new Error(
+          "Rule with id 6 was skipped as the 'regexFilter' value exceeded the 2KB memory limit when compiled.",
+        );
+      }
+      return baseUpdate({ removeRuleIds, addRules });
+    },
+  );
+
+  const request = vi.fn(async () => response(policy()));
+  vi.stubGlobal('fetch', request);
+  await import('./worker.js');
+  await send({ type: 'sync' });
+
+  expect(rules.some((r) => r.id === 6)).toBe(false);
+  expect(rules.length).toBeGreaterThan(10);
+  expect(session.applied_id).toBe('test-session');
+  expect(session.error).toBe('');
+  const ackBody = JSON.parse(request.mock.calls.at(-1)[1].body);
+  expect(ackBody.applied_id).toBe('test-session');
+  expect(warn).toHaveBeenCalledWith(
+    expect.stringContaining('Session rule id 6 failed to apply'),
+  );
+  expect(warn).toHaveBeenCalledWith(
+    expect.stringContaining('exceeded the 2KB memory limit'),
+  );
+
+  // Subsequent sync for the same policy matches the installed subset cleanly.
+  chrome.declarativeNetRequest.updateSessionRules.mockClear();
+  await send({ type: 'sync' });
+  expect(
+    chrome.declarativeNetRequest.updateSessionRules,
+  ).not.toHaveBeenCalled();
+  warn.mockRestore();
+});
+
+it('forwards stored DNR error text in heartbeat body and clears it after sync succeeds', async () => {
+  session.error =
+    "Rule with id 6 was skipped as the 'regexFilter' value exceeded the 2KB memory limit when compiled.";
+  const request = vi.fn(async () => response(policy()));
+  vi.stubGlobal('fetch', request);
+  await import('./worker.js');
+  await send({ type: 'sync' });
+
+  expect(request).toHaveBeenCalledTimes(2);
+  const heartbeatBody = JSON.parse(request.mock.calls[0][1].body);
+  expect(heartbeatBody.error).toBe(
+    "Rule with id 6 was skipped as the 'regexFilter' value exceeded the 2KB memory limit when compiled.",
+  );
+  const ackBody = JSON.parse(request.mock.calls[1][1].body);
+  expect(ackBody.error).toBe('');
+  expect(session.error).toBe('');
+});
+
+it('removes only desktop session rules when desktop reports paused: true and keeps Website Controls active', async () => {
+  local.websiteControls = {
+    blockCustomWebsites: true,
+    customWebsites: ['reddit.com'],
+    blockDistractingWebsites: true,
+    blockAdultWebsites: true,
+  };
+  let desktopPaused = false;
+  const request = vi.fn(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      policy: desktopPaused ? null : policy(),
+      test_id: '',
+      adult_block_enabled: !desktopPaused,
+      paused: desktopPaused,
+    }),
+  }));
+  vi.stubGlobal('fetch', request);
+  await import('./worker.js');
+
+  await send({ type: 'sync' });
+  expect(rules.length).toBeGreaterThan(0);
+  expect(dynamicRules.length).toBeGreaterThan(0);
+
+  // Turning Preelock Off removes desktop session rules only;
+  // extension Website Controls (including Block Adult Websites) keep blocking.
+  desktopPaused = true;
+  await send({ type: 'sync' });
+  expect(rules).toHaveLength(0);
+  expect(session.applied_id).toBe('');
+  expect(dynamicRules.length).toBeGreaterThan(0);
+  expect(local.websiteControls).toEqual({
+    blockCustomWebsites: true,
+    customWebsites: ['reddit.com'],
+    blockDistractingWebsites: true,
+    blockAdultWebsites: true,
+  });
+
+  // Unpaired / disconnected state also removes session rules only and keeps Website Controls active.
+  local.token = '';
+  await send({ type: 'sync' });
+  expect(rules).toHaveLength(0);
+  expect(dynamicRules.length).toBeGreaterThan(0);
+});
+
+it('never reloads, navigates, or scripts open YouTube tabs on install, startup, connect, or disconnect', async () => {
+  const youtubeTab = {
+    id: 501,
+    url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
+  };
+  chrome.tabs.query = async () => [youtubeTab];
+  const request = vi.fn(async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      policy: null,
+      test_id: '',
+      adult_block_enabled: false,
+      paused: false,
+    }),
+  }));
+  vi.stubGlobal('fetch', request);
+
+  await import('./worker.js');
+
+  const onInstalled = chrome.runtime.onInstalled.addListener.mock.calls[0]?.[0];
+  const onStartup = chrome.runtime.onStartup.addListener.mock.calls[0]?.[0];
+  expect(typeof onInstalled).toBe('function');
+  expect(typeof onStartup).toBe('function');
+
+  // Install / extension reload lifecycle
+  onInstalled({ reason: 'install' });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Browser startup lifecycle
+  onStartup();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Connect sync (no active session)
+  await send({ type: 'sync', force: true });
+
+  // Disconnect / unpaired sync
+  local.token = '';
+  await send({ type: 'sync', force: true });
+
+  expect(chrome.tabs.reload).not.toHaveBeenCalled();
+  expect(chrome.tabs.update).not.toHaveBeenCalled();
+  expect(chrome.tabs.goBack).not.toHaveBeenCalled();
+  expect(chrome.tabs.discard).not.toHaveBeenCalled();
+  expect(chrome.scripting.executeScript).not.toHaveBeenCalled();
+  expect(chrome.scripting.insertCSS).not.toHaveBeenCalled();
 });

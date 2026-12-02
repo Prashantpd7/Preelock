@@ -329,6 +329,17 @@ impl IpcClient {
         }
     }
 
+    pub fn call_raw_with_timeout(
+        &self,
+        req: &IpcRequest,
+        io: Duration,
+    ) -> Result<IpcResponse, String> {
+        let ep = read_endpoint(&self.data_dir.join(ENDPOINT_FILE))
+            .ok_or_else(|| "Background engine IPC endpoint is not available.".to_string())?;
+        let connect = Duration::from_secs(1).min(io);
+        send_http_rpc_bounded(&ep, req, connect, io)
+    }
+
     pub fn call_raw(&self, req: &IpcRequest) -> Result<IpcResponse, String> {
         let mut self_healed = false;
         loop {
@@ -375,6 +386,18 @@ impl IpcClient {
         let ep = read_endpoint(&self.data_dir.join(ENDPOINT_FILE))
             .ok_or_else(|| "Background engine IPC endpoint is not available.".to_string())?;
         let resp = send_http_rpc(&ep, &IpcRequest::Ping)?;
+        if !resp.ok {
+            return Err(resp.error.unwrap_or_else(|| "Ping failed.".into()));
+        }
+        serde_json::from_value(resp.payload.unwrap_or(serde_json::Value::Null))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn ping_with_timeout(&self, io: std::time::Duration) -> Result<PingInfo, String> {
+        let ep = read_endpoint(&self.data_dir.join(ENDPOINT_FILE))
+            .ok_or_else(|| "Background engine IPC endpoint is not available.".to_string())?;
+        let connect = std::time::Duration::from_secs(1).min(io);
+        let resp = send_http_rpc_bounded(&ep, &IpcRequest::Ping, connect, io)?;
         if !resp.ok {
             return Err(resp.error.unwrap_or_else(|| "Ping failed.".into()));
         }
@@ -444,8 +467,30 @@ impl IpcClient {
         self.call_typed(&IpcRequest::Snapshot)
     }
 
+    pub fn snapshot_with_timeout(&self, io: Duration) -> Result<Snapshot, String> {
+        let resp = self.call_raw_with_timeout(&IpcRequest::Snapshot, io)?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Background request failed.".into()));
+        }
+        let val = resp.payload.unwrap_or(serde_json::Value::Null);
+        serde_json::from_value(val).map_err(|e| e.to_string())
+    }
+
     pub fn execute(&self, action: Action) -> Result<Snapshot, String> {
         self.call_typed(&IpcRequest::Execute { action })
+    }
+
+    pub fn execute_with_timeout(&self, action: Action, io: Duration) -> Result<Snapshot, String> {
+        let resp = self.call_raw_with_timeout(&IpcRequest::Execute { action }, io)?;
+        if !resp.ok {
+            return Err(resp
+                .error
+                .unwrap_or_else(|| "Background request failed.".into()));
+        }
+        let val = resp.payload.unwrap_or(serde_json::Value::Null);
+        serde_json::from_value(val).map_err(|e| e.to_string())
     }
 
     pub fn block_attempts(&self) -> Result<Vec<crate::stats::BlockAttempt>, String> {

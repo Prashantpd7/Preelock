@@ -52,6 +52,7 @@ pub const DEFAULT_HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
 pub const BACKUP_HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts.preelock.bak";
 pub const BLOCK_START_MARKER: &str = "# === PREELOCK BLOCKLIST START ===";
 pub const BLOCK_END_MARKER: &str = "# === PREELOCK BLOCKLIST END ===";
+const LEASE_MARKER_PREFIX: &str = "# Managed by Preelock. lease_until=";
 
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
 ///
@@ -246,14 +247,19 @@ pub fn probe_hosts_write_access() -> HostsWriteAccess {
     }
 }
 
-/// Formats the Preelock block section for the Windows hosts file.
-///
-/// Maps each domain (and its `www.` variant if not already prefixed) to both
-/// IPv4 loopback (`127.0.0.1`) and IPv6 loopback (`::1`).
-pub fn generate_hosts_block_section(domains: &[String]) -> String {
+/// Formats the Preelock block section for the Windows hosts file, optionally
+/// embedding a `lease_until=<epoch_secs>` comment so an expired section can be
+/// swept on startup if the engine never got to clean it up.
+pub fn generate_hosts_block_section_with_lease(
+    domains: &[String],
+    lease_until: Option<u64>,
+) -> String {
     let mut lines = Vec::new();
     lines.push(BLOCK_START_MARKER.to_string());
-    lines.push("# Managed by Preelock. Do not edit this section manually.".to_string());
+    match lease_until {
+        Some(secs) => lines.push(format!("{LEASE_MARKER_PREFIX}{secs}")),
+        None => lines.push("# Managed by Preelock. Do not edit this section manually.".to_string()),
+    }
 
     let mut sorted = domains.to_vec();
     sorted.sort();
@@ -275,6 +281,44 @@ pub fn generate_hosts_block_section(domains: &[String]) -> String {
 
     lines.push(BLOCK_END_MARKER.to_string());
     lines.join("\r\n") + "\r\n"
+}
+
+/// Formats the Preelock block section for the Windows hosts file.
+///
+/// Maps each domain (and its `www.` variant if not already prefixed) to both
+/// IPv4 loopback (`127.0.0.1`) and IPv6 loopback (`::1`).
+pub fn generate_hosts_block_section(domains: &[String]) -> String {
+    generate_hosts_block_section_with_lease(domains, None)
+}
+
+/// Parses `lease_until=<epoch_secs>` from inside the Preelock hosts block section.
+pub fn parse_hosts_lease_until(content: &str) -> Option<u64> {
+    let mut in_block = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == BLOCK_START_MARKER {
+            in_block = true;
+            continue;
+        }
+        if trimmed == BLOCK_END_MARKER {
+            break;
+        }
+        if in_block {
+            if let Some(rest) = trimmed.strip_prefix(LEASE_MARKER_PREFIX) {
+                if let Ok(secs) = rest.trim().parse::<u64>() {
+                    return Some(secs);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when the Preelock hosts section carries a lease deadline that
+/// has already passed at `now_secs`.
+pub fn is_hosts_section_expired(content: &str, now_secs: u64) -> bool {
+    content.contains(BLOCK_START_MARKER)
+        && parse_hosts_lease_until(content).is_some_and(|lease| now_secs >= lease)
 }
 
 /// Removes any existing Preelock block section from hosts file content.
@@ -304,14 +348,19 @@ pub fn strip_hosts_rules_from_content(content: &str) -> String {
     out
 }
 
-/// Injects the Preelock block section into existing hosts file content,
-/// replacing any previous block section while preserving all external entries.
-pub fn apply_hosts_rules_to_content(original_content: &str, domains: &[String]) -> String {
+/// Injects the Preelock block section (with optional lease deadline) into
+/// existing hosts file content, replacing any previous block section while
+/// preserving all external entries.
+pub fn apply_hosts_rules_to_content_with_lease(
+    original_content: &str,
+    domains: &[String],
+    lease_until: Option<u64>,
+) -> String {
     let stripped = strip_hosts_rules_from_content(original_content);
     if domains.is_empty() {
         return stripped;
     }
-    let block_section = generate_hosts_block_section(domains);
+    let block_section = generate_hosts_block_section_with_lease(domains, lease_until);
     if stripped.ends_with("\r\n") || stripped.ends_with('\n') {
         format!("{stripped}{block_section}")
     } else if stripped.is_empty() {
@@ -319,6 +368,12 @@ pub fn apply_hosts_rules_to_content(original_content: &str, domains: &[String]) 
     } else {
         format!("{stripped}\r\n{block_section}")
     }
+}
+
+/// Injects the Preelock block section into existing hosts file content,
+/// replacing any previous block section while preserving all external entries.
+pub fn apply_hosts_rules_to_content(original_content: &str, domains: &[String]) -> String {
+    apply_hosts_rules_to_content_with_lease(original_content, domains, None)
 }
 
 /// Checks whether one-time UAC elevation is still required to write the hosts file.
@@ -449,8 +504,9 @@ pub fn run_admin_setup() -> Result<(), String> {
     }
 }
 
-/// Applies domain blocks to the Windows hosts file and flushes the DNS resolver cache.
-pub fn apply_blocks(domains: &[String]) -> Result<(), String> {
+/// Applies domain blocks (with an optional lease deadline comment) to the
+/// Windows hosts file and flushes the DNS resolver cache.
+pub fn apply_blocks_with_lease(domains: &[String], lease_until: Option<u64>) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let hosts_path = Path::new(DEFAULT_HOSTS_PATH);
@@ -473,7 +529,8 @@ pub fn apply_blocks(domains: &[String]) -> Result<(), String> {
             }
         }
 
-        let updated_content = apply_hosts_rules_to_content(&current_content, domains);
+        let updated_content =
+            apply_hosts_rules_to_content_with_lease(&current_content, domains, lease_until);
         write_file_with_retry(hosts_path, &updated_content)
             .map_err(|e| format!("Failed to write to {DEFAULT_HOSTS_PATH}: {e}"))?;
 
@@ -495,15 +552,50 @@ pub fn apply_blocks(domains: &[String]) -> Result<(), String> {
         flush_dns_cache();
 
         log::info!(
-            "[WINDOWS_HOSTS] Successfully applied {} blocked domains to hosts file",
+            "[WINDOWS_HOSTS] Successfully applied {} blocked domains to hosts file (lease_until={lease_until:?})",
             domains.len()
         );
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = domains;
+        let _ = (domains, lease_until);
         Ok(())
+    }
+}
+
+/// Applies domain blocks to the Windows hosts file and flushes the DNS resolver cache.
+pub fn apply_blocks(domains: &[String]) -> Result<(), String> {
+    apply_blocks_with_lease(domains, None)
+}
+
+/// Startup sweep: drops any Windows hosts block section whose embedded
+/// `lease_until` deadline has already passed. Returns `Ok(true)` if an
+/// expired section was removed.
+pub fn sweep_expired_hosts_section(now_secs: u64) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let hosts_path = Path::new(DEFAULT_HOSTS_PATH);
+        if !hosts_path.exists() {
+            return Ok(false);
+        }
+        let content = read_file_with_retry(hosts_path)
+            .map_err(|e| format!("Failed to read {DEFAULT_HOSTS_PATH}: {e}"))?;
+        if is_hosts_section_expired(&content, now_secs) {
+            log::warn!(
+                "[WINDOWS_HOSTS] Sweeping expired hosts block section (now_secs={now_secs}, lease_until={:?})",
+                parse_hosts_lease_until(&content)
+            );
+            clear_blocks()?;
+            let _ = crate::windows_firewall::clear_firewall_rules();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = now_secs;
+        Ok(false)
     }
 }
 
@@ -608,6 +700,26 @@ mod tests {
         let original = "127.0.0.1 localhost\r\n# === PREELOCK BLOCKLIST START ===\r\n127.0.0.1 bad.com\r\n# === PREELOCK BLOCKLIST END ===\r\n";
         let updated = apply_hosts_rules_to_content(original, &[]);
         assert_eq!(updated, "127.0.0.1 localhost\r\n");
+    }
+
+    #[test]
+    fn test_hosts_lease_marker_round_trip_and_expiry() {
+        let domains = vec!["reddit.com".to_string()];
+        let applied = apply_hosts_rules_to_content_with_lease(
+            "127.0.0.1 localhost\r\n",
+            &domains,
+            Some(2_000_000),
+        );
+        assert_eq!(parse_hosts_lease_until(&applied), Some(2_000_000));
+        // Live lease must never be considered expired before its deadline.
+        assert!(!is_hosts_section_expired(&applied, 1_999_999));
+        // At or past lease_until, the startup sweep treats it as expired.
+        assert!(is_hosts_section_expired(&applied, 2_000_000));
+        assert!(is_hosts_section_expired(&applied, 2_000_500));
+        // Section without lease comment is not dropped by lease expiry check.
+        let legacy = apply_hosts_rules_to_content("127.0.0.1 localhost\r\n", &domains);
+        assert_eq!(parse_hosts_lease_until(&legacy), None);
+        assert!(!is_hosts_section_expired(&legacy, 9_999_999));
     }
 
     #[test]

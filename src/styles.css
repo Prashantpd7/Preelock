@@ -368,8 +368,8 @@ nav a.active {
 :root[data-theme='light'] .power-button.is-off svg {
   color: #395e1d;
 }
-.app-shell.preelock-powered-off .sidebar-top,
-.app-shell.preelock-powered-off .main-shell {
+.app-shell.preelock-powered-off .is-powered-off-dim,
+.app-shell.preelock-powered-off .main-pages-powered-off {
   opacity: 0.28;
   filter: grayscale(40%);
   pointer-events: none !important;

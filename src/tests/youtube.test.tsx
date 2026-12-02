@@ -32,7 +32,12 @@ vi.mock('../services/api', () => ({
 const connectedSetup = {
   platform: 'macos',
   native_available: true,
-  applications: [{ id: 'com.microsoft.VSCode', name: 'VS Code' }],
+  applications: [
+    { id: 'com.microsoft.VSCode', name: 'VS Code' },
+    // A running browser is listed in the app picker alongside the work
+    // apps, exactly like on a real machine.
+    { id: 'ai.perplexity.comet', name: 'Comet' },
+  ],
   browsers: [{ id: 'ai.perplexity.comet', name: 'Comet' }],
   camera_permission: 'not_requested',
   pairing_token: 'x'.repeat(64),
@@ -74,7 +79,123 @@ async function openAppsStep(
   }
   await user.click(screen.getByRole('button', { name: 'Continue' }));
   await user.click(screen.getByRole('checkbox', { name: 'VS Code' }));
+  // Website and YouTube blocking need a browser picked in the app list.
+  await user.click(screen.getByRole('checkbox', { name: 'Comet' }));
 }
+
+it('disables Website blocking and YouTube blocking until a browser is picked', async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Focus Sessions' });
+  await user.click(screen.getByRole('button', { name: 'New session' }));
+  await user.type(screen.getByLabelText('Task name'), 'Study physics');
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  await user.click(screen.getByRole('checkbox', { name: 'VS Code' }));
+  const website = screen.getByRole('checkbox', { name: 'Website blocking' });
+  const youtube = screen.getByRole('checkbox', { name: 'YouTube blocking' });
+  expect(website).toBeDisabled();
+  expect(youtube).toBeDisabled();
+  // Clicking the dimmed option warns instead of checking it.
+  await user.click(
+    screen.getByText('Website blocking', { selector: 'strong' }),
+  );
+  expect(website).not.toBeChecked();
+  expect(
+    screen.getByText('Select a browser above to use these options.'),
+  ).toBeInTheDocument();
+  await user.click(
+    screen.getByText('YouTube blocking', { selector: 'strong' }),
+  );
+  expect(youtube).not.toBeChecked();
+  expect(
+    screen.queryByRole('checkbox', { name: 'Block distracting websites' }),
+  ).not.toBeInTheDocument();
+  // Picking a browser in the app list unlocks both options.
+  await user.click(screen.getByRole('checkbox', { name: 'Comet' }));
+  expect(website).toBeEnabled();
+  expect(youtube).toBeEnabled();
+  await user.click(website);
+  expect(website).toBeChecked();
+  await user.click(youtube);
+  expect(youtube).toBeChecked();
+  // Dropping the browser locks them again and both read as off, so no
+  // browser-less blocking rule can reach the session.
+  await user.click(screen.getByRole('checkbox', { name: 'Comet' }));
+  expect(website).toBeDisabled();
+  expect(youtube).toBeDisabled();
+  expect(website).not.toBeChecked();
+  expect(youtube).not.toBeChecked();
+  expect(
+    screen.queryByRole('checkbox', { name: 'Block distracting websites' }),
+  ).not.toBeInTheDocument();
+  // Re-picking the browser brings the user's own tick back.
+  await user.click(screen.getByRole('checkbox', { name: 'Comet' }));
+  expect(website).toBeChecked();
+  expect(youtube).toBeChecked();
+});
+
+// The same apps step builds a schedule and a one-shot too, so the browser
+// and app rules must hold there as well.
+for (const entry of ['New schedule', 'New one-shot']) {
+  it(`gates blocking options and Continue the same way for ${entry}`, async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole('heading', { name: 'Focus Sessions' });
+    await user.click(screen.getByRole('button', { name: entry }));
+    await user.type(screen.getByLabelText('Task name'), 'Study physics');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByRole('heading', {
+      name: 'Which apps will you use?',
+    });
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled();
+    const website = screen.getByRole('checkbox', {
+      name: 'Website blocking',
+    });
+    const youtube = screen.getByRole('checkbox', {
+      name: 'YouTube blocking',
+    });
+    expect(website).toBeDisabled();
+    expect(youtube).toBeDisabled();
+    await user.click(
+      screen.getByText('Website blocking', { selector: 'strong' }),
+    );
+    expect(website).not.toBeChecked();
+    expect(
+      screen.getByText('Select a browser above to use these options.'),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('checkbox', { name: 'VS Code' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Comet' }));
+    expect(website).toBeEnabled();
+    expect(youtube).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+  });
+}
+
+it('keeps Continue on the apps step until at least one app is picked', async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole('heading', { name: 'Focus Sessions' });
+  await user.click(screen.getByRole('button', { name: 'New session' }));
+  await user.type(screen.getByLabelText('Task name'), 'Study physics');
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  await screen.findByRole('heading', { name: 'Which apps will you use?' });
+  const cont = screen.getByRole('button', { name: 'Continue' });
+  expect(cont).toBeDisabled();
+  expect(
+    screen.getByText('Select at least one app above to continue.'),
+  ).toBeInTheDocument();
+  await user.click(cont);
+  expect(
+    screen.queryByRole('heading', { name: 'Ready to focus?' }),
+  ).not.toBeInTheDocument();
+  expect(api.execute).not.toHaveBeenCalled();
+  await user.click(screen.getByRole('checkbox', { name: 'VS Code' }));
+  expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+  await user.click(screen.getByRole('button', { name: 'Continue' }));
+  expect(
+    screen.getByRole('heading', { name: 'Ready to focus?' }),
+  ).toBeInTheDocument();
+});
 
 it('keeps Website blocking and YouTube blocking unchecked by default in Standard and Strict modes', async () => {
   const user = userEvent.setup();

@@ -167,9 +167,15 @@ public class SocketServer {
         case "apply":
             let owner = json["owner"] as? String ?? "session"
             let domains = json["domains"] as? [String] ?? []
-            let strict = json["strict_until"] as? UInt64
+            let strict = (json["strict_until"] as? NSNumber)?.uint64Value
+            let lease = (json["lease_until"] as? NSNumber)?.uint64Value
 
-            let combined = StateStore.apply(owner: owner, domains: domains, strictUntil: strict)
+            let combined = StateStore.apply(
+                owner: owner,
+                domains: domains,
+                strictUntil: strict,
+                leaseUntil: lease
+            )
             let expandedHosts = HostsManager.expandDomains(
                 allDomains: combined,
                 userDomains: StateStore.firewallDomains()
@@ -190,6 +196,14 @@ public class SocketServer {
             }
             enqueueApply(combined)
             return "{\"status\":\"ok\",\"blocked_count\":\(combined.count),\"queued\":true}"
+
+        case "renew":
+            let owner = json["owner"] as? String ?? "session"
+            if let lease = (json["lease_until"] as? NSNumber)?.uint64Value {
+                let renewed = StateStore.renew(owner: owner, leaseUntil: lease)
+                return "{\"status\":\"ok\",\"renewed\":\(renewed)}"
+            }
+            return "{\"status\":\"error\",\"message\":\"lease_until required\"}"
 
         case "clear":
             let owner = json["owner"] as? String ?? "session"
@@ -229,7 +243,7 @@ public class SocketServer {
             let strict = StateStore.getStrictUntil()
             let strictStr = strict != nil ? "\(strict!)" : "null"
             let domainsJson = (try? String(data: JSONSerialization.data(withJSONObject: domains), encoding: .utf8)) ?? "[]"
-            return "{\"status\":\"ok\",\"running\":true,\"version\":3,\"domains\":\(domainsJson),\"strict_until\":\(strictStr)}"
+            return "{\"status\":\"ok\",\"running\":true,\"version\":4,\"domains\":\(domainsJson),\"strict_until\":\(strictStr)}"
 
         case "refresh":
             let fwDomains = StateStore.firewallDomains()

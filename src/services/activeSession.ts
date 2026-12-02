@@ -338,3 +338,111 @@ export function verificationText(focus: FocusConfig | undefined): string {
     ? "Checks your apps and that you're at your desk."
     : 'Checks which app you are using.';
 }
+
+export interface StuckPreparingState {
+  stuck: boolean;
+  showContinueWithoutExtension: boolean;
+  showCancelSession: boolean;
+  problemText: string | null;
+}
+
+export interface StuckControlOptions {
+  isEngineDown?: boolean;
+}
+
+/** Visibility rules for the escape buttons on ActiveSessionBanner:
+ *  - During `preparing` with zero seconds elapsed and a detected problem:
+ *    - "Cancel session" appears for any detected problem.
+ *    - "Continue without extension" appears ONLY when:
+ *      (a) the session uses extension-dependent features, AND
+ *      (b) the extension was connected when the session started, AND
+ *      (c) the problem is extension-only (extension disconnected/unreachable,
+ *          not a helper, browser-detection, website-detection, or engine issue).
+ *  - After the session has started (`running` or `paused`):
+ *    - "Continue without extension" NEVER appears once the timer has started.
+ *    - "Cancel session" appears ONLY when a real session-breaking error is
+ *      detected (`isEngineDown` or `session.preparing_error` set). Plain
+ *      extension disconnects or normal focus-waiting never show it. */
+export function stuckPreparingControls(
+  session: Session,
+  browser: BrowserStatus | undefined,
+  options: StuckControlOptions = {},
+): StuckPreparingState {
+  const none: StuckPreparingState = {
+    stuck: false,
+    showContinueWithoutExtension: false,
+    showCancelSession: false,
+    problemText: null,
+  };
+  const engineDown = options.isEngineDown === true;
+  if (session.status !== 'preparing') {
+    if (session.status !== 'running' && session.status !== 'paused') {
+      return none;
+    }
+    const postStartError = engineDown
+      ? 'Background engine unavailable — blocking is paused or stuck. Cancel session to clear all blocks.'
+      : session.preparing_error?.trim() || '';
+    if (!postStartError) return none;
+    return {
+      stuck: true,
+      showContinueWithoutExtension: false,
+      showCancelSession: true,
+      problemText: postStartError,
+    };
+  }
+
+  const fullDurationMs = session.duration_minutes * 60_000;
+  const zeroElapsed =
+    session.started_at == null &&
+    session.focused_ms === 0 &&
+    session.remaining_ms >= fullDurationMs;
+  if (!zeroElapsed && !engineDown) return none;
+
+  const preparingErr = session.preparing_error?.trim() || '';
+  const browserErr = browser?.error?.trim() || '';
+  const elapsedPreparingMs =
+    typeof session.preparing_since_ms === 'number'
+      ? Math.max(0, Date.now() - session.preparing_since_ms)
+      : null;
+  const timedOutPreparing =
+    elapsedPreparingMs === null || elapsedPreparingMs >= 15_000;
+  const problemText = engineDown
+    ? 'Background engine unavailable — session cannot start.'
+    : preparingErr ||
+      (browserErr
+        ? `Extension acknowledgement not received: ${browserErr}`
+        : timedOutPreparing
+          ? 'Session did not finish preparing within 15 seconds.'
+          : '');
+  if (!problemText) return none;
+
+  const hasExtensionFeatures =
+    hasYouTubeRules(session.focus) || sessionNeedsBrowser(session.focus);
+  const wasConnectedAtStart = session.preparing_had_connected_browser === true;
+  const lower = problemText.toLowerCase();
+  const nonExtensionIssue =
+    engineDown ||
+    lower.includes('helper') ||
+    lower.includes('browser not detected') ||
+    lower.includes('website not detected') ||
+    lower.includes('dns') ||
+    lower.includes('permission') ||
+    lower.includes('background engine');
+  const extensionUnreachable =
+    !browser?.connected ||
+    Boolean(browserErr) ||
+    lower.includes('extension acknowledgement not received') ||
+    lower.includes('extension');
+
+  return {
+    stuck: true,
+    showContinueWithoutExtension:
+      zeroElapsed &&
+      hasExtensionFeatures &&
+      wasConnectedAtStart &&
+      !nonExtensionIssue &&
+      extensionUnreachable,
+    showCancelSession: true,
+    problemText,
+  };
+}

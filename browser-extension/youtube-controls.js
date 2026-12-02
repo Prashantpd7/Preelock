@@ -13,6 +13,7 @@
 
   var DEFAULT_YOUTUBE_CONTROLS = {
     version: SCHEMA_VERSION,
+    enabled: false,
     home: {
       hideHomeFeed: false,
       redirectToSubscriptions: false,
@@ -174,11 +175,11 @@
   ];
 
   function cloneDefaults() {
-    var copy = { version: SCHEMA_VERSION };
+    var copy = { version: SCHEMA_VERSION, enabled: false };
     var sections = Object.keys(DEFAULT_YOUTUBE_CONTROLS);
     for (var i = 0; i < sections.length; i++) {
       var section = sections[i];
-      if (section === 'version') continue;
+      if (section === 'version' || section === 'enabled') continue;
       copy[section] = {};
       var keys = Object.keys(DEFAULT_YOUTUBE_CONTROLS[section]);
       for (var j = 0; j < keys.length; j++) {
@@ -194,10 +195,13 @@
   function normalizeYoutubeControls(raw) {
     var normalized = cloneDefaults();
     if (!raw || typeof raw !== 'object') return normalized;
+    if (typeof raw.enabled === 'boolean') {
+      normalized.enabled = raw.enabled;
+    }
     var sections = Object.keys(DEFAULT_YOUTUBE_CONTROLS);
     for (var i = 0; i < sections.length; i++) {
       var section = sections[i];
-      if (section === 'version') continue;
+      if (section === 'version' || section === 'enabled') continue;
       var rawSection = raw[section];
       if (!rawSection || typeof rawSection !== 'object') continue;
       var keys = Object.keys(DEFAULT_YOUTUBE_CONTROLS[section]);
@@ -277,13 +281,18 @@
     var sections = Object.keys(normalized);
     for (var i = 0; i < sections.length; i++) {
       var section = sections[i];
-      if (section === 'version') continue;
+      if (section === 'version' || section === 'enabled') continue;
       var keys = Object.keys(normalized[section]);
       for (var j = 0; j < keys.length; j++) {
         if (normalized[section][keys[j]] === true) count++;
       }
     }
     return count;
+  }
+
+  function areYoutubeControlsEnabled(controls) {
+    var normalized = normalizeYoutubeControls(controls);
+    return Boolean(normalized.enabled);
   }
 
   function isMainYouTubeHost(hostname) {
@@ -719,6 +728,7 @@
 
   function controlsCss(rawControls) {
     var c = normalizeYoutubeControls(rawControls);
+    if (!c.enabled) return '';
     var selectors = controlsHiddenSelectors(c);
     var rules = [];
     for (var i = 0; i < selectors.length; i++) {
@@ -771,6 +781,7 @@
     setControlValue: setControlValue,
     hasActiveYoutubeControls: hasActiveYoutubeControls,
     countActiveControls: countActiveControls,
+    areYoutubeControlsEnabled: areYoutubeControlsEnabled,
     isMainYouTubeHost: isMainYouTubeHost,
     isShortsPath: isShortsPath,
     youtubeRouteKind: youtubeRouteKind,

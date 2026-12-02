@@ -270,29 +270,20 @@ export function isSearchSurfaceUrl(urlString) {
     (route) => path === route || path.startsWith(route + '/'),
   );
 }
-// DNR patterns for the same surfaces, grouped so one policy adds nine rules
-// instead of one per engine: the box rule (root path) for every engine, then
-// one rule per distinct results route. `www.` and the bare host only,
-// exactly like isSearchSurfaceUrl.
+// DNR patterns for the same surfaces, one per search engine so no single
+// regexFilter compiles near Chrome's 2 KB RE2 program limit: each pattern
+// matches that engine's box (root path) and its results routes on the bare
+// host or `www.` only, exactly like isSearchSurfaceUrl.
 function searchSurfacePatterns() {
-  const routes = new Map();
-  for (const engine of SEARCH_SURFACES) {
-    for (const route of engine.routes) {
-      const seen = routes.get(route) || [];
-      seen.push(escapeRegExp(engine.host));
-      routes.set(route, seen);
+  return SEARCH_SURFACES.map((engine) => {
+    const host = escapeRegExp(engine.host);
+    const box = '/(?:[?#].*)?';
+    if (!engine.routes.length) {
+      return `^https?://(?:www\\.)?${host}(?::\\d+)?${box}$`;
     }
-  }
-  const all = SEARCH_SURFACES.map((engine) => escapeRegExp(engine.host)).join(
-    '|',
-  );
-  const out = [`^https?://(?:www\\.)?(?:${all})(?::\\d+)?/(?:[?#].*)?$`];
-  for (const [route, hosts] of routes) {
-    out.push(
-      `^https?://(?:www\\.)?(?:${hosts.join('|')})(?::\\d+)?${escapeRegExp(route)}(?:[/?#].*)?$`,
-    );
-  }
-  return out;
+    const routes = engine.routes.map(escapeRegExp).join('|');
+    return `^https?://(?:www\\.)?${host}(?::\\d+)?(?:${box}|(?:${routes})(?:[/?#].*)?)$`;
+  });
 }
 // ---- The Chrome Web Store, never blocked by a session.
 // Mirrors Rust focus.rs EXTENSION_STORE_HOSTS exactly - keep the two in

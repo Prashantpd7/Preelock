@@ -61,20 +61,8 @@ class HelperApp {
         // Start socket server
         server.start()
 
-        // Drop any expired session blocks on daemon startup (prevent zombie blocks)
-        var state = StateStore.load()
-        let now = UInt64(Date().timeIntervalSince1970)
-        let strict = state.strictUntil ?? 0
-        let strictSecs = strict > 100_000_000_000 ? (strict / 1000) : strict
-
-        if now >= strictSecs {
-            // Strict mode has expired or was not set; drop stale session blocks
-            state.activeOwners.removeValue(forKey: "session")
-            if state.activeOwners.isEmpty {
-                state.strictUntil = nil
-            }
-            StateStore.save(state)
-        }
+        // Drop any expired owner blocks on daemon startup (prevent zombie blocks)
+        _ = StateStore.pruneExpiredOwners()
 
         // Restore any still-valid persisted block (e.g. active strict session or active app lock)
         let activeDomains = StateStore.allDomains()
@@ -93,12 +81,30 @@ class HelperApp {
             PFManager.clear()
         }
 
-        // Schedule periodic 2-minute PF refresh (accumulates rotated CDN IPs and restores PF after VPN/sleep)
+        // Schedule periodic 60-second lease sweep + 2-minute PF refresh
+        var tickCount = 0
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 120, repeating: 120)
+        timer.schedule(deadline: .now() + 60, repeating: 60)
         timer.setEventHandler {
+            tickCount += 1
+            let pruned = StateStore.pruneExpiredOwners()
+            let activeDomains = StateStore.allDomains()
             let fwDomains = StateStore.firewallDomains()
-            if !fwDomains.isEmpty {
+            if pruned {
+                print("Dropped expired owner leases; \(activeDomains.count) active blocked domains remain.")
+                if activeDomains.isEmpty {
+                    try? HostsManager.clear()
+                    PFManager.clear()
+                } else {
+                    let expandedHosts = HostsManager.expandDomains(allDomains: activeDomains, userDomains: fwDomains)
+                    try? HostsManager.apply(domains: expandedHosts)
+                    if fwDomains.isEmpty {
+                        PFManager.clear()
+                    } else {
+                        PFManager.apply(domains: fwDomains, forceRefresh: true)
+                    }
+                }
+            } else if tickCount % 2 == 0 && !fwDomains.isEmpty {
                 print("Running scheduled PF rule re-resolution for \(fwDomains.count) domains...")
                 PFManager.apply(domains: fwDomains, forceRefresh: true)
             }

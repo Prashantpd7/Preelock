@@ -408,7 +408,7 @@ pub(crate) fn scheduled_task_xml(exe: &str) -> String {
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <Priority>5</Priority>
     <RestartOnFailure>
       <Interval>PT1M</Interval>
       <Count>999</Count>
@@ -570,11 +570,25 @@ fn register_startup(exe: &Path, data_dir: &Path) -> Result<bool, String> {
                 "Task Scheduler active.",
             );
             // Run the scheduled task immediately so it runs independently under svchost.exe
-            let _ = Command::new("schtasks.exe")
+            let run_res = Command::new("schtasks.exe")
                 .args(["/Run", "/TN", WINDOWS_TASK_NAME])
                 .creation_flags(0x08000000)
                 .output();
-            Ok(true)
+            let started = match run_res {
+                Ok(run_out) if run_out.status.success() => true,
+                Ok(run_out) => {
+                    let err = String::from_utf8_lossy(&run_out.stderr).trim().to_string();
+                    if !err.is_empty() {
+                        log::warn!("schtasks /Run returned non-zero: {err}");
+                    }
+                    lock_held(data_dir)
+                }
+                Err(error) => {
+                    log::warn!("schtasks /Run invocation failed: {error}");
+                    lock_held(data_dir)
+                }
+            };
+            Ok(started)
         }
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -779,7 +793,20 @@ fn find_preelock_lock_holder(_lock_path: &Path) -> Option<u32> {
     None
 }
 
+const STARTUP_WINDOW_MS: i64 = 15_000;
+const SPAWN_PING_POLLS: usize = 200; // 200 * 50 ms = 10.0 s
+
+fn is_lock_holder_starting_up(meta: Option<&BackgroundMeta>, now_ms: i64) -> bool {
+    meta.is_some_and(|m| !m.ipc && now_ms.saturating_sub(m.updated_ms).abs() < STARTUP_WINDOW_MS)
+}
+
 fn stop_stale_background(data_dir: &Path) {
+    if is_lock_holder_starting_up(read_background_meta(data_dir).as_ref(), crate::clock::now()) {
+        log::info!(
+            "Background lock holder is still inside its startup window; refusing to kill it."
+        );
+        return;
+    }
     let mut candidate_pids = Vec::new();
     if let Some(meta) = read_background_meta(data_dir) {
         candidate_pids.push(meta.pid);
@@ -828,7 +855,85 @@ pub fn reset_spawn_circuit_breaker() {
 
 pub fn manual_restart_background(data_dir: &Path) -> Result<(), String> {
     reset_spawn_circuit_breaker();
+    let client = crate::ipc::IpcClient::new(data_dir);
+    // If ping succeeds but a real snapshot RPC hangs/fails, the background
+    // event loop is wedged; stop it so ensure_running_inner spawns a clean one.
+    if client
+        .ping_with_timeout(std::time::Duration::from_secs(1))
+        .is_ok()
+        && client
+            .snapshot_with_timeout(std::time::Duration::from_secs(2))
+            .is_err()
+    {
+        stop_background(data_dir);
+    }
     ensure_running_inner(data_dir)
+}
+
+const CIRCUIT_BREAKER_RECOVERY_MS: u64 = 30_000;
+
+fn should_reset_circuit_breaker(
+    consecutive_failed_spawns: u32,
+    last_spawn_time_ms: u64,
+    now_ms: u64,
+) -> bool {
+    consecutive_failed_spawns >= MAX_CONSECUTIVE_RELAUNCHES
+        && last_spawn_time_ms > 0
+        && now_ms.saturating_sub(last_spawn_time_ms) >= CIRCUIT_BREAKER_RECOVERY_MS
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_bg_creation_flags(breakaway: bool) -> u32 {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    if breakaway {
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_gui_creation_flags(breakaway: bool) -> u32 {
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    if breakaway {
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+    } else {
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn allow_foreground_activation_windows(pid: Option<u32>) {
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        let _ = AllowSetForegroundWindow(pid.unwrap_or(ASFW_ANY));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_with_breakaway_fallback(
+    build_cmd: impl Fn() -> Command,
+    flags_with_breakaway: u32,
+    flags_without_breakaway: u32,
+) -> std::io::Result<Child> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = build_cmd();
+    cmd.creation_flags(flags_with_breakaway);
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        Err(first_err) => {
+            log::warn!(
+                "Windows spawn with CREATE_BREAKAWAY_FROM_JOB failed ({first_err}); retrying without breakaway."
+            );
+            let mut fallback = build_cmd();
+            fallback.creation_flags(flags_without_breakaway);
+            fallback.spawn()
+        }
+    }
 }
 
 fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
@@ -850,17 +955,29 @@ fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
         return Ok(());
     }
 
+    let now_ms = crate::clock::continuous_ms();
+    if should_reset_circuit_breaker(
+        guard.consecutive_failed_spawns,
+        guard.last_spawn_time_ms,
+        now_ms,
+    ) {
+        log::info!(
+            "Background engine circuit breaker cooldown elapsed after {}ms; resetting attempts for recovery.",
+            now_ms.saturating_sub(guard.last_spawn_time_ms)
+        );
+        guard.consecutive_failed_spawns = 0;
+    }
+
     // Circuit breaker check: MAX_CONSECUTIVE_RELAUNCHES = 3
     if guard.consecutive_failed_spawns >= MAX_CONSECUTIVE_RELAUNCHES {
         log::warn!(
-            "Background engine spawn circuit breaker tripped after {} failed attempts; not spawning.",
+            "Background engine spawn circuit breaker tripped after {} failed attempts; waiting for cooldown or manual restart.",
             guard.consecutive_failed_spawns
         );
         return Err("Background engine unavailable — restart the app".to_string());
     }
 
     // Cooldown check: 5 seconds (5000 ms)
-    let now_ms = crate::clock::continuous_ms();
     if guard.last_spawn_time_ms > 0 && now_ms.saturating_sub(guard.last_spawn_time_ms) < 5_000 {
         log::warn!("Background engine spawn cooldown in progress (last attempt was <5s ago); skipping spawn.");
         return Err("Background engine spawn cooldown active".to_string());
@@ -889,10 +1006,8 @@ fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
         let mut ipc_ok = client.ping().is_ok();
         if !ipc_ok {
             let meta = read_background_meta(data_dir);
-            let starting_up = meta
-                .as_ref()
-                .is_some_and(|m| !m.ipc && (crate::clock::now() - m.updated_ms).abs() < 10_000);
-            let max_polls = if starting_up { 100 } else { 10 };
+            let starting_up = is_lock_holder_starting_up(meta.as_ref(), crate::clock::now());
+            let max_polls = if starting_up { SPAWN_PING_POLLS } else { 10 };
             for _ in 0..max_polls {
                 thread::sleep(Duration::from_millis(50));
                 if client.ping().is_ok() {
@@ -921,6 +1036,15 @@ fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
             log::info!("Development binary replacing existing background engine.");
             stop_stale_background(data_dir);
         } else if lock_held(data_dir) {
+            if is_lock_holder_starting_up(
+                read_background_meta(data_dir).as_ref(),
+                crate::clock::now(),
+            ) {
+                log::info!(
+                    "Background lock holder is still mid-startup; waiting instead of killing it."
+                );
+                return Err("Background engine is still starting up.".to_string());
+            }
             log::warn!("Background lock holder is not responding to IPC; replacing it.");
             stop_stale_background(data_dir);
         }
@@ -928,49 +1052,64 @@ fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
         clear_stale_runtime_files(data_dir);
     }
     if supervised_started {
-        // Give launchd a brief moment to spawn the bootstrapped agent before
-        // falling back to a direct spawn.
-        for _ in 0..40 {
+        // Give launchd / Windows service startup up to 2s to grab the lock,
+        // and once the lock is held keep waiting up to SPAWN_PING_POLLS (10s)
+        // for IPC ping readiness instead of returning Ok before the socket exists.
+        for poll in 0..SPAWN_PING_POLLS {
             if client.ping().is_ok() {
                 guard.consecutive_failed_spawns = 0;
                 return Ok(());
             }
+            if poll >= 40 && !lock_held(data_dir) {
+                break;
+            }
             thread::sleep(Duration::from_millis(50));
         }
         if lock_held(data_dir) {
-            if client.ping().is_ok() {
-                guard.consecutive_failed_spawns = 0;
-            }
-            return Ok(());
+            return Err("Background engine is still starting up.".to_string());
         }
     }
-    let mut command = Command::new(&exe);
-    command
-        .arg(ARG)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(unix)]
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        command.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut command = Command::new(&exe);
+        command
+            .arg(ARG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        command
+            .spawn()
+            .map_err(|e| format!("Could not start background engine: {e}"))?;
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS
-        command.creation_flags(0x08000000 | 0x00000200 | 0x01000000 | 0x00000008);
-    }
-    command
-        .spawn()
+        spawn_windows_with_breakaway_fallback(
+            || {
+                let mut command = Command::new(&exe);
+                command
+                    .arg(ARG)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                command
+            },
+            windows_bg_creation_flags(true),
+            windows_bg_creation_flags(false),
+        )
         .map_err(|e| format!("Could not start background engine: {e}"))?;
+    }
 
-    // Wait for the spawned engine to initialize and answer ping (up to 3.0s)
+    // Wait for the spawned engine to initialize and answer ping (up to 10.0s)
     let mut ping_success = false;
-    for _ in 0..60 {
+    for _ in 0..SPAWN_PING_POLLS {
         thread::sleep(Duration::from_millis(50));
         if client.ping().is_ok() {
             ping_success = true;
@@ -1426,26 +1565,59 @@ fn spawn_gui_in_user_session(spawned: &mut Option<Child>) -> bool {
             );
             false
         } else {
-            let mut cmd = Command::new(&gui);
-            if let Some(parent) = gui.parent() {
-                cmd.current_dir(parent);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
-            }
-            match cmd.spawn() {
-                Ok(child) => {
-                    *spawned = Some(child);
-                    true
+                let correlation = crate::lifecycle_log::new_correlation("supervisor");
+                allow_foreground_activation_windows(None);
+                match spawn_windows_with_breakaway_fallback(
+                    || {
+                        let mut cmd = Command::new(&gui);
+                        if let Some(parent) = gui.parent() {
+                            cmd.current_dir(parent);
+                        }
+                        cmd.env(crate::lifecycle_log::LAUNCH_SOURCE_ENV, "supervisor")
+                            .env(crate::lifecycle_log::CORRELATION_ENV, &correlation)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        cmd
+                    },
+                    windows_gui_creation_flags(true),
+                    windows_gui_creation_flags(false),
+                ) {
+                    Ok(child) => {
+                        let pid = child.id();
+                        allow_foreground_activation_windows(Some(pid));
+                        log::info!(
+                            "lifecycle event=gui_request result=launched source=supervisor correlation={correlation} pid={pid}"
+                        );
+                        *spawned = Some(child);
+                        true
+                    }
+                    Err(error) => {
+                        log::warn!("Could not relaunch Preelock UI {}: {error}", gui.display());
+                        false
+                    }
                 }
-                Err(error) => {
-                    log::warn!("Could not relaunch Preelock UI {}: {error}", gui.display());
-                    false
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut cmd = Command::new(&gui);
+                if let Some(parent) = gui.parent() {
+                    cmd.current_dir(parent);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                match cmd.spawn() {
+                    Ok(child) => {
+                        *spawned = Some(child);
+                        true
+                    }
+                    Err(error) => {
+                        log::warn!("Could not relaunch Preelock UI {}: {error}", gui.display());
+                        false
+                    }
                 }
             }
         }
@@ -1581,6 +1753,14 @@ fn handle_ipc_request(
     }
 }
 
+/// Whether the background supervisor should keep/relaunch the GUI window.
+/// Force-quit protection applies ONLY when the background engine is ticking
+/// cleanly and at least one active session is healthy (Running/Paused with
+/// started timer, remaining time > 0, no error, not globally paused).
+pub(crate) fn should_supervise_relaunch(engine: &Engine, engine_tick_healthy: bool) -> bool {
+    engine_tick_healthy && engine.has_healthy_active()
+}
+
 pub fn run() -> i32 {
     crate::platform::init_background_daemon();
     crate::lifecycle_log::init();
@@ -1688,6 +1868,7 @@ pub fn run() -> i32 {
     let mut spawned_gui: Option<Child> = None;
     let mut next_tick = std::time::Instant::now();
     let mut next_supervisor_check = std::time::Instant::now();
+    let mut engine_tick_healthy = true;
     // One notice per GUI-relaunch outage, so a circuit-broken relaunch
     // cannot spam the notification centre every 200 ms.
     let mut gui_relaunch_warned = false;
@@ -1740,12 +1921,10 @@ pub fn run() -> i32 {
             next_supervisor_check = now_instant + Duration::from_millis(200);
 
             let ui_alive = supervisor.poll_ui_alive(&dir);
-            // Anti-bypass: reopen for EVERY live session kind, not only
-            // Strict. `has_active()` covers Running, Preparing and Paused
-            // sessions (instant, scheduled, one-shot and Pomodoro), and is
-            // false only when no session is live or the global power
-            // toggle is off (an explicit user release, not a quit bypass).
-            let should_supervise = engine.has_active();
+            // Anti-bypass: reopen for EVERY healthy active session kind, not
+            // only Strict, while letting stuck/phantom/errored/Preparing
+            // sessions or an unhealthy engine close cleanly on force-quit.
+            let should_supervise = should_supervise_relaunch(&engine, engine_tick_healthy);
             if supervisor.evaluate(
                 crate::clock::continuous_ms(),
                 should_supervise,
@@ -1805,8 +1984,14 @@ pub fn run() -> i32 {
                 let _ = crate::cli::write_result(&dir, &outcome);
             }
 
-            if let Err(error) = engine.tick() {
-                log::error!("Background engine tick failed: {error}");
+            match engine.tick() {
+                Ok(()) => {
+                    engine_tick_healthy = true;
+                }
+                Err(error) => {
+                    engine_tick_healthy = false;
+                    log::error!("Background engine tick failed: {error}");
+                }
             }
 
             if let Err(error) = touch(&dir.join(HEARTBEAT)) {
@@ -2429,6 +2614,30 @@ mod tests {
     }
 
     #[test]
+    fn startup_window_protects_mid_startup_lock_holder_from_stale_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        write_background_meta(dir.path(), false);
+        let meta = read_background_meta(dir.path()).unwrap();
+        assert!(is_lock_holder_starting_up(
+            Some(&meta),
+            meta.updated_ms + 1_000
+        ));
+        assert!(!is_lock_holder_starting_up(
+            Some(&meta),
+            meta.updated_ms + STARTUP_WINDOW_MS + 1
+        ));
+        // Even if stop_stale_background is called while mid-startup, it must
+        // preserve the meta file and refuse to kill the starting process.
+        stop_stale_background(dir.path());
+        assert!(read_background_meta(dir.path()).is_some());
+
+        // Once IPC is marked ready, it is no longer "mid-startup".
+        write_background_meta(dir.path(), true);
+        let ready = read_background_meta(dir.path()).unwrap();
+        assert!(!is_lock_holder_starting_up(Some(&ready), ready.updated_ms));
+    }
+
+    #[test]
     fn windows_strict_session_relaunch_evaluates_correctly() {
         let mut sup = UiRelaunchSupervisor::default();
         let now = 10_000;
@@ -2662,5 +2871,131 @@ mod tests {
             ),
             "Relaunch allowed after grace period has elapsed"
         );
+    }
+
+    #[test]
+    fn spawn_circuit_breaker_recovers_after_cooldown() {
+        assert!(!should_reset_circuit_breaker(2, 10_000, 50_000));
+        assert!(!should_reset_circuit_breaker(3, 10_000, 20_000));
+        assert!(should_reset_circuit_breaker(
+            3,
+            10_000,
+            10_000 + CIRCUIT_BREAKER_RECOVERY_MS
+        ));
+    }
+
+    #[test]
+    fn supervisor_only_relaunches_healthy_active_sessions_when_engine_is_responsive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("relaunch-health.sqlite");
+        let mut engine = Engine::open(&db_path).unwrap();
+        let created = engine
+            .execute(crate::models::Action::CreateSession {
+                title: "Health Check".into(),
+                minutes: 25,
+                allow_pause: true,
+                focus: crate::focus::FocusConfig::default(),
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let id = created.sessions[0].id.clone();
+        engine
+            .execute(crate::models::Action::StartSession { id })
+            .unwrap();
+
+        let t0 = crate::clock::continuous_ms();
+
+        // Healthy active session + responsive engine -> relaunches.
+        assert!(should_supervise_relaunch(&engine, true));
+        let mut sup = UiRelaunchSupervisor::default();
+        assert!(!sup.evaluate(t0, should_supervise_relaunch(&engine, true), false, false));
+        assert!(sup.evaluate(
+            t0 + RELAUNCH_DELAY_MS,
+            should_supervise_relaunch(&engine, true),
+            false,
+            false
+        ));
+
+        // Unhealthy engine tick -> never relaunches.
+        assert!(!should_supervise_relaunch(&engine, false));
+        let mut sup_err_tick = UiRelaunchSupervisor::default();
+        assert!(!sup_err_tick.evaluate(
+            t0 + RELAUNCH_DELAY_MS,
+            should_supervise_relaunch(&engine, false),
+            false,
+            false
+        ));
+
+        // Stuck in Preparing with no timer -> never relaunches.
+        let snapshot = engine.snapshot().unwrap();
+        let mut prep_data = snapshot;
+        prep_data.sessions[0].status = crate::models::Status::Preparing;
+        prep_data.sessions[0].started_at = None;
+        prep_data.sessions[0].preparing_error = None;
+        drop(engine);
+        let mut db = crate::database::Database::open(&db_path).unwrap();
+        db.save(&prep_data).unwrap();
+        drop(db);
+
+        let engine = Engine::open(&db_path).unwrap();
+        assert!(!should_supervise_relaunch(&engine, true));
+        let mut sup_prep = UiRelaunchSupervisor::default();
+        assert!(!sup_prep.evaluate(t0, should_supervise_relaunch(&engine, true), false, false));
+        assert!(!sup_prep.evaluate(
+            t0 + RELAUNCH_DELAY_MS,
+            should_supervise_relaunch(&engine, true),
+            false,
+            false
+        ));
+
+        // Running with preparing_error -> never relaunches.
+        drop(engine);
+        let mut err_data = prep_data;
+        err_data.sessions[0].status = crate::models::Status::Running;
+        err_data.sessions[0].started_at = Some(crate::clock::now());
+        err_data.sessions[0].preparing_error = Some("Extension failed".into());
+        let mut db = crate::database::Database::open(&db_path).unwrap();
+        db.save(&err_data).unwrap();
+        drop(db);
+
+        let engine = Engine::open(&db_path).unwrap();
+        assert!(!should_supervise_relaunch(&engine, true));
+        let mut sup_err = UiRelaunchSupervisor::default();
+        assert!(!sup_err.evaluate(t0, should_supervise_relaunch(&engine, true), false, false));
+        assert!(!sup_err.evaluate(
+            t0 + RELAUNCH_DELAY_MS,
+            should_supervise_relaunch(&engine, true),
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn windows_creation_flags_and_priority_isolate_background_and_gui() {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+        let bg_breakaway = windows_bg_creation_flags(true);
+        assert_ne!(bg_breakaway & CREATE_NO_WINDOW, 0);
+        assert_ne!(bg_breakaway & CREATE_NEW_PROCESS_GROUP, 0);
+        assert_ne!(bg_breakaway & CREATE_BREAKAWAY_FROM_JOB, 0);
+        assert_eq!(bg_breakaway & DETACHED_PROCESS, 0);
+
+        let bg_fallback = windows_bg_creation_flags(false);
+        assert_eq!(bg_fallback, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+
+        let gui_breakaway = windows_gui_creation_flags(true);
+        assert_ne!(gui_breakaway & DETACHED_PROCESS, 0);
+        assert_ne!(gui_breakaway & CREATE_NEW_PROCESS_GROUP, 0);
+        assert_ne!(gui_breakaway & CREATE_BREAKAWAY_FROM_JOB, 0);
+
+        let gui_fallback = windows_gui_creation_flags(false);
+        assert_eq!(gui_fallback, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+
+        let xml = scheduled_task_xml(r"C:\Program Files\Preelock\Preelock.exe");
+        assert!(xml.contains("<Priority>5</Priority>"));
     }
 }

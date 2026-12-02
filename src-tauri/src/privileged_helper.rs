@@ -20,7 +20,7 @@ pub const DEFAULT_HELPER_SOCKET: &str = "/var/run/preelock-helper.sock";
 pub const HELPER_PLIST_PATH: &str = "/Library/LaunchDaemons/com.preelock.helper.plist";
 pub const HELPER_BINARY_SYSTEM_PATH: &str = "/Library/PrivilegedHelperTools/preelock-helper";
 pub const HELPER_SUDOERS_PATH: &str = "/etc/sudoers.d/preelock-helper";
-pub const HELPER_VERSION: u32 = 3;
+pub const HELPER_VERSION: u32 = 4;
 
 pub const HOSTS_START_MARKER: &str = "# === PREELOCK BLOCKLIST START ===";
 pub const HOSTS_END_MARKER: &str = "# === PREELOCK BLOCKLIST END ===";
@@ -41,31 +41,70 @@ static ACTIVE_OWNERS: std::sync::Mutex<Option<std::collections::BTreeMap<String,
 struct OwnerBlock {
     domains: Vec<String>,
     strict_until: Option<u64>,
+    lease_until: Option<u64>,
+    last_lease_sent_at: u64,
 }
 
-/// Records an owner's desired block and returns `(union, changed)`.
-/// `changed == false` means the engine is re-publishing an identical
-/// policy on its 1-second tick; the caller must not touch the helper or
-/// `/etc/hosts` in that case. This is what stops the resolver + pfctl
-/// storm that starved IPC and flipped hosts on and off every second.
-fn remember_owner(
+const LEASE_RENEW_INTERVAL_SECS: u64 = 30;
+
+fn current_epoch_secs() -> u64 {
+    (crate::clock::now() / 1000).max(0) as u64
+}
+
+/// Records an owner's desired block and returns `(union, policy_changed, lease_needs_renew)`.
+/// `policy_changed == false` means the engine is re-publishing an identical
+/// policy on its 1-second tick; the caller must not rewrite `/etc/hosts` or
+/// `pfctl` on every tick. When only `lease_until` advances, a lightweight
+/// lease renewal runs at most every `LEASE_RENEW_INTERVAL_SECS`.
+fn remember_owner_with_lease(
     owner: &str,
     domains: &[String],
     strict_until: Option<u64>,
-) -> (Vec<String>, bool) {
+    lease_until: Option<u64>,
+) -> (Vec<String>, bool, bool) {
     let mut guard = ACTIVE_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(Default::default);
-    let next = OwnerBlock {
-        domains: domains.to_vec(),
-        strict_until,
-    };
     if domains.is_empty() {
         let removed = map.remove(owner).is_some();
-        return (union_of(map), removed);
+        return (union_of(map), removed, false);
     }
-    let changed = map.get(owner) != Some(&next);
-    map.insert(owner.to_string(), next);
-    (union_of(map), changed)
+    let now_secs = current_epoch_secs();
+    let existing = map.get(owner);
+    let policy_changed = existing
+        .map(|prev| prev.domains != domains || prev.strict_until != strict_until)
+        .unwrap_or(true);
+    let lease_needs_renew = !policy_changed
+        && lease_until.is_some()
+        && existing.is_some_and(|prev| {
+            now_secs.saturating_sub(prev.last_lease_sent_at) >= LEASE_RENEW_INTERVAL_SECS
+                || lease_until.is_some_and(|next| {
+                    prev.lease_until
+                        .is_none_or(|old| next.saturating_sub(old) >= LEASE_RENEW_INTERVAL_SECS)
+                })
+        });
+    let last_lease_sent_at = if policy_changed || lease_needs_renew {
+        now_secs
+    } else {
+        existing.map(|prev| prev.last_lease_sent_at).unwrap_or(0)
+    };
+    map.insert(
+        owner.to_string(),
+        OwnerBlock {
+            domains: domains.to_vec(),
+            strict_until,
+            lease_until,
+            last_lease_sent_at,
+        },
+    );
+    (union_of(map), policy_changed, lease_needs_renew)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn max_owner_lease() -> Option<u64> {
+    let guard = ACTIVE_OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|map| map.values().filter_map(|b| b.lease_until).max())
 }
 
 fn non_adult_union() -> Vec<String> {
@@ -219,7 +258,7 @@ fn maybe_update_installed_helper() {
         .stderr(std::process::Stdio::null())
         .status();
     if matches!(status, Ok(s) if s.success()) {
-        for _ in 0..15 {
+        for _ in 0..40 {
             if send_helper_socket_command(r#"{"command":"status"}"#).is_ok() {
                 break;
             }
@@ -503,6 +542,22 @@ pub fn send_helper_socket_command(msg: &str) -> Result<String, String> {
         let _ = msg;
         Err("Unix socket not supported".into())
     }
+}
+
+#[cfg(target_os = "macos")]
+fn send_helper_socket_command_with_retry(msg: &str) -> Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        match send_helper_socket_command(msg) {
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.starts_with("Socket connection error:") && attempt < 4 => {
+                last_err = err;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(target_os = "macos")]
@@ -1135,20 +1190,103 @@ pub fn enforce_allowlist_browser_tabs(_allowed_domains: &[String], _skip_youtube
 #[cfg(not(target_os = "macos"))]
 pub fn redirect_blocked_tab_for_browser(_app_id: &str, _blocked_domain: &str) {}
 
-/// Applies website blocking rules across both hosts and PF firewall.
-///
-/// Caller identifies themselves with `owner` (e.g. `"session"` or `"app_lock"`).
-/// If `strict_until` is provided, strict mode prevents cancellation before that timestamp.
-pub fn apply_block(
+#[cfg(target_os = "windows")]
+fn windows_firewall_generation() -> &'static std::sync::atomic::AtomicU64 {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    &GEN
+}
+
+#[cfg(target_os = "windows")]
+fn bump_windows_firewall_generation() -> u64 {
+    windows_firewall_generation().fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+/// Runs Windows firewall DNS lookups + `netsh` updates off the single-threaded
+/// engine IPC loop, coalescing rapid updates to the latest requested domain set.
+#[cfg(target_os = "windows")]
+fn schedule_windows_firewall_update(domains: Vec<String>) {
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    struct Queue {
+        state: Mutex<Option<(u64, Vec<String>)>>,
+        wake: Condvar,
+    }
+
+    static WORKER: OnceLock<Arc<Queue>> = OnceLock::new();
+    let queue = WORKER.get_or_init(|| {
+        let q = Arc::new(Queue {
+            state: Mutex::new(None),
+            wake: Condvar::new(),
+        });
+        let q_worker = Arc::clone(&q);
+        let _ = std::thread::Builder::new()
+            .name("preelock-win-firewall".into())
+            .spawn(move || loop {
+                let job = {
+                    let mut guard = q_worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(next) = guard.take() {
+                            break next;
+                        }
+                        guard = q_worker.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let (gen, doms) = job;
+                let res = if doms.is_empty() {
+                    if windows_firewall_generation().load(std::sync::atomic::Ordering::Acquire)
+                        == gen
+                    {
+                        crate::windows_firewall::clear_firewall_rules()
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    crate::windows_firewall::apply_firewall_rules_if_current(
+                        &doms,
+                        windows_firewall_generation(),
+                        gen,
+                    )
+                };
+                if let Err(err) = res {
+                    log::warn!("[WINDOWS_FIREWALL] Background firewall update failed: {err}");
+                }
+            });
+        q
+    });
+
+    let gen = bump_windows_firewall_generation();
+    let mut guard = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((gen, domains));
+    queue.wake.notify_one();
+}
+
+/// Applies website blocking rules across both hosts and PF firewall, with an
+/// owner-scoped `lease_until` deadline (epoch seconds) so an abandoned block
+/// self-expires without the engine.
+pub fn apply_block_with_lease(
     owner: &str,
     domains: &[String],
     strict_until: Option<u64>,
+    lease_until: Option<u64>,
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         maybe_update_installed_helper();
-        let (union, changed) = remember_owner(owner, domains, strict_until);
-        if !changed {
+        let (union, policy_changed, lease_needs_renew) =
+            remember_owner_with_lease(owner, domains, strict_until, lease_until);
+        if !policy_changed {
+            if lease_needs_renew {
+                if let (Some(lease), true) = (lease_until, is_helper_installed()) {
+                    let json = serde_json::json!({
+                        "command": "renew",
+                        "owner": owner,
+                        "lease_until": lease
+                    });
+                    if let Err(e) = send_helper_socket_command(&json.to_string()) {
+                        log::debug!("[PRIVILEGED_HELPER] Lease renew for {owner} skipped: {e}");
+                    }
+                }
+            }
             return Ok(());
         }
         let expanded_union = expand_user_domains_for_hosts(&union, &non_adult_union());
@@ -1157,9 +1295,10 @@ pub fn apply_block(
                 "command": "apply",
                 "owner": owner,
                 "domains": domains,
-                "strict_until": strict_until
+                "strict_until": strict_until,
+                "lease_until": lease_until
             });
-            match send_helper_socket_command(&json.to_string()) {
+            match send_helper_socket_command_with_retry(&json.to_string()) {
                 Ok(resp) => {
                     log::info!("[PRIVILEGED_HELPER] Applied block for owner {owner}: {resp}");
                     Ok(())
@@ -1198,27 +1337,41 @@ pub fn apply_block(
     }
     #[cfg(target_os = "windows")]
     {
-        let (union, changed) = remember_owner(owner, domains, strict_until);
-        if !changed {
+        let (union, policy_changed, lease_needs_renew) =
+            remember_owner_with_lease(owner, domains, strict_until, lease_until);
+        if !policy_changed && !lease_needs_renew {
             return Ok(());
         }
         let user_doms = non_adult_union();
         let expanded_union = expand_user_domains_for_hosts(&union, &user_doms);
+        let max_lease = max_owner_lease();
         if expanded_union.is_empty() {
             crate::windows_hosts::clear_blocks()?;
         } else {
-            crate::windows_hosts::apply_blocks(&expanded_union)?;
+            crate::windows_hosts::apply_blocks_with_lease(&expanded_union, max_lease)?;
         }
-        if owner != "adult_block" {
-            crate::windows_firewall::apply_firewall_rules(&user_doms)?;
+        if policy_changed && owner != "adult_block" {
+            schedule_windows_firewall_update(user_doms);
         }
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (owner, domains, strict_until);
+        let _ = (owner, domains, strict_until, lease_until);
         Ok(())
     }
+}
+
+/// Applies website blocking rules across both hosts and PF firewall.
+///
+/// Caller identifies themselves with `owner` (e.g. `"session"` or `"app_lock"`).
+/// If `strict_until` is provided, strict mode prevents cancellation before that timestamp.
+pub fn apply_block(
+    owner: &str,
+    domains: &[String],
+    strict_until: Option<u64>,
+) -> Result<(), String> {
+    apply_block_with_lease(owner, domains, strict_until, None)
 }
 
 /// Clears website blocking rules for the given owner.
@@ -1247,7 +1400,7 @@ pub fn clear_block(owner: &str) -> Result<(), String> {
                 "owner": owner,
                 "force": true
             });
-            match send_helper_socket_command(&json.to_string()) {
+            match send_helper_socket_command_with_retry(&json.to_string()) {
                 Ok(resp) => {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp) {
                         if v.get("status").and_then(|s| s.as_str()) == Some("ok") {
@@ -1291,7 +1444,7 @@ pub fn clear_block(owner: &str) -> Result<(), String> {
             crate::windows_hosts::apply_blocks(&expanded_union)?;
         }
         if owner != "adult_block" {
-            crate::windows_firewall::apply_firewall_rules(&user_doms)?;
+            schedule_windows_firewall_update(user_doms);
         }
         Ok(())
     }
@@ -1364,6 +1517,166 @@ pub fn get_system_blocking_status() -> serde_json::Value {
     })
 }
 
+/// Clears **only** the `"session"` owner's OS blocks without needing the
+/// background engine, preserving timed `app_lock` and `adult_block` rules.
+///
+/// The GUI process keeps its own empty `ACTIVE_OWNERS` registry, so calling
+/// `clear_block("session")` directly from the GUI would see no local owner and
+/// return early without touching the helper or hosts file. This helper sends
+/// `clear` for `"session"` directly to the privileged helper daemon on macOS
+/// (which preserves every other owner in `helper_state.json`), and on fallback
+/// or Windows rewrites hosts/firewall strictly from the surviving non-session
+/// locks passed in.
+pub fn clear_session_blocks_preserving(
+    surviving_non_adult: &[String],
+    surviving_adult: bool,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let _ = forget_owner("session");
+        TEST_SESSION_CLEAR_CALLS.with(|calls| {
+            calls
+                .borrow_mut()
+                .push((surviving_non_adult.to_vec(), surviving_adult));
+        });
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = forget_owner("session");
+            if let Ok(mut guard) = LAST_ALLOWLIST_TABS.lock() {
+                *guard = None;
+            }
+            let has_survivors = !surviving_non_adult.is_empty() || surviving_adult;
+            let mut helper_ok = false;
+            if is_helper_installed() {
+                let json = serde_json::json!({
+                    "command": "clear",
+                    "owner": "session",
+                    "force": true
+                })
+                .to_string();
+                for attempt in 0..3 {
+                    match send_helper_socket_command(&json) {
+                        Ok(resp) => {
+                            helper_ok = serde_json::from_str::<serde_json::Value>(&resp)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("status").and_then(|s| s.as_str()).map(|s| s == "ok")
+                                })
+                                .unwrap_or(false);
+                            log::info!(
+                                "[UNBLOCK] Helper session-only clear attempt {}: {resp}",
+                                attempt + 1
+                            );
+                            if helper_ok {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "[UNBLOCK] Helper session-only clear attempt {} failed: {e}",
+                                attempt + 1
+                            );
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+
+            if !helper_ok {
+                let mut surviving_union: Vec<String> = surviving_non_adult.to_vec();
+                if surviving_adult {
+                    surviving_union.extend(crate::adult_block::all_adult_domains().iter().cloned());
+                }
+                surviving_union.sort();
+                surviving_union.dedup();
+                let expanded_union =
+                    expand_user_domains_for_hosts(&surviving_union, surviving_non_adult);
+                if expanded_union.is_empty() {
+                    crate::macos_hosts::clear_blocks()?;
+                } else {
+                    crate::macos_hosts::apply_blocks(&expanded_union)?;
+                }
+            }
+
+            let _ = std::process::Command::new("/usr/bin/dscacheutil")
+                .arg("-flushcache")
+                .status();
+            let _ = std::process::Command::new("/usr/bin/killall")
+                .args(["-HUP", "mDNSResponder"])
+                .status();
+
+            if !has_survivors {
+                let hosts_clean = std::fs::read_to_string("/etc/hosts")
+                    .map(|c| !c.contains(HOSTS_START_MARKER))
+                    .unwrap_or(true);
+                let anchor_clean = if is_helper_installed() {
+                    std::fs::read_to_string("/etc/pf.anchors/com.preelock")
+                        .map(|c| {
+                            !c.lines()
+                                .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                        })
+                        .unwrap_or(true)
+                } else {
+                    true
+                };
+                if !hosts_clean || !anchor_clean {
+                    return Err(format!(
+                        "Session blocks remain after session-only clear: hosts_clean={hosts_clean} anchor_clean={anchor_clean}"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = forget_owner("session");
+            let mut surviving_union: Vec<String> = surviving_non_adult.to_vec();
+            if surviving_adult {
+                surviving_union.extend(crate::adult_block::all_adult_domains().iter().cloned());
+            }
+            surviving_union.sort();
+            surviving_union.dedup();
+            let expanded_union =
+                expand_user_domains_for_hosts(&surviving_union, surviving_non_adult);
+            let hosts_result = if expanded_union.is_empty() {
+                crate::windows_hosts::clear_blocks()
+            } else {
+                crate::windows_hosts::apply_blocks(&expanded_union)
+            };
+            let firewall_result = if surviving_non_adult.is_empty() {
+                let _ = bump_windows_firewall_generation();
+                crate::windows_firewall::clear_firewall_rules()
+            } else {
+                schedule_windows_firewall_update(surviving_non_adult.to_vec());
+                Ok(())
+            };
+
+            if expanded_union.is_empty() {
+                let hosts_clean = std::fs::read_to_string(crate::windows_hosts::DEFAULT_HOSTS_PATH)
+                    .map(|c| !c.contains(HOSTS_START_MARKER) && !c.contains(HOSTS_END_MARKER))
+                    .unwrap_or(true);
+                if !hosts_clean {
+                    return Err(
+                        "Session blocks remain after session-only clear: hosts_clean=false"
+                            .to_string(),
+                    );
+                }
+            }
+            hosts_result?;
+            firewall_result
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (surviving_non_adult, surviving_adult);
+            Ok(())
+        }
+    }
+}
+
 /// Flushes all blocks across the entire machine (privileged helper remove + /etc/hosts clear).
 pub fn flush_all_blocks() -> Result<(), String> {
     unblock_everything("manual flush")
@@ -1378,6 +1691,8 @@ pub fn flush_all_blocks() -> Result<(), String> {
 /// reading `/etc/hosts` and the anchor back, never by trusting a return code.
 pub fn unblock_everything(reason: &str) -> Result<(), String> {
     let _ = reason;
+    #[cfg(test)]
+    TEST_UNBLOCK_CALLS.with(|calls| calls.set(calls.get() + 1));
     #[cfg(target_os = "macos")]
     {
         reset_owners();
@@ -1447,6 +1762,7 @@ pub fn unblock_everything(reason: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         reset_owners();
+        let _ = bump_windows_firewall_generation();
         let hosts_result = crate::windows_hosts::clear_blocks();
         let firewall_result = crate::windows_firewall::clear_firewall_rules();
 
@@ -1468,6 +1784,214 @@ pub fn unblock_everything(reason: &str) -> Result<(), String> {
     {
         Ok(())
     }
+}
+
+// ============================================================================
+// SESSION-START PREFLIGHT & READ-BACK VERIFICATION
+// ============================================================================
+
+// Test-only seams (thread-local so parallel tests never interfere):
+// bit 1 = preflight fails, bit 2 = block apply fails, bit 4 = read-back
+// verification fails.
+#[cfg(test)]
+thread_local! {
+    static TEST_BLOCK_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_UNBLOCK_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_SESSION_CLEAR_CALLS: std::cell::RefCell<Vec<(Vec<String>, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(test)]
+pub(crate) fn reset_test_clear_tracking() {
+    TEST_UNBLOCK_CALLS.with(|c| c.set(0));
+    TEST_SESSION_CLEAR_CALLS.with(|c| c.borrow_mut().clear());
+}
+#[cfg(test)]
+pub(crate) fn take_test_clear_tracking() -> (u32, Vec<(Vec<String>, bool)>) {
+    let unblocks = TEST_UNBLOCK_CALLS.with(|c| c.replace(0));
+    let session_clears = TEST_SESSION_CLEAR_CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    (unblocks, session_clears)
+}
+#[cfg(test)]
+pub(crate) fn set_test_block_failures(mask: u32) {
+    TEST_BLOCK_FAILS.with(|cell| cell.set(mask));
+}
+#[cfg(test)]
+fn test_block_preflight_fails() -> bool {
+    TEST_BLOCK_FAILS.with(|cell| cell.get() & 1 != 0)
+}
+#[cfg(test)]
+pub(crate) fn test_block_apply_fails() -> bool {
+    TEST_BLOCK_FAILS.with(|cell| cell.get() & 2 != 0)
+}
+#[cfg(test)]
+fn test_block_verify_fails() -> bool {
+    TEST_BLOCK_FAILS.with(|cell| cell.get() & 4 != 0)
+}
+
+/// Bounded preflight of the enforcement backend, run BEFORE a session is
+/// persisted or blocked (the user rule: an error must never leave a blocked
+/// machine without a started session).
+///
+/// * macOS: one `{"command":"status"}` helper round-trip on the existing
+///   3 s socket timeout. A helper that is installed but wedged fails here
+///   instead of mid-publish after the session already reached the DB.
+/// * Windows: the hosts-writability probe. A hosts failure fails the
+///   start; firewall failure stays non-fatal exactly as today (verified
+///   by `verify_session_blocks`, which reads hosts back, never netsh).
+/// * Web/dev builds and tests: no OS calls; tests drive the seam bits.
+pub fn preflight_blocking_backend() -> Result<(), String> {
+    #[cfg(test)]
+    {
+        if test_block_preflight_fails() {
+            Err("Simulated blocking-backend preflight failure (test)".to_string())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            send_helper_socket_command(r#"{"command":"status"}"#)
+                .map(|resp| {
+                    log::info!("[PREFLIGHT] Blocking helper answered the status probe");
+                    let _ = resp;
+                })
+                .map_err(|error| format!("The Blocking Helper did not answer: {error}"))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if crate::windows_hosts::is_admin_setup_required() {
+                Err("The hosts file is not writable, so website blocking cannot be applied. Run the one-time Windows blocking setup as administrator.".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(())
+        }
+    }
+}
+
+/// Whether `domain` appears as a target token inside the Preelock section
+/// of a hosts-file body (IP first, then one or more host tokens per line).
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn hosts_section_contains(hosts: &str, domain: &str) -> bool {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
+        return true;
+    }
+    let www = format!("www.{domain}");
+    let mut in_section = false;
+    for line in hosts.lines() {
+        let trimmed = line.trim();
+        if trimmed == HOSTS_START_MARKER {
+            in_section = true;
+            continue;
+        }
+        if trimmed == HOSTS_END_MARKER {
+            in_section = false;
+            continue;
+        }
+        if !in_section || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.split_whitespace().skip(1).any(|token| {
+            token.trim_end_matches('.') == domain || token.trim_end_matches('.') == www
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read-back verification after a session-start apply: every expected
+/// domain must actually be present in the system blocking state — the
+/// hosts section on both platforms, or (macOS) the helper's own blocked
+/// set, which is what the daemon writes and restores from. Mirrors the
+/// unblock_everything rule: an apply that does not verify is not an apply.
+pub fn verify_session_blocks(expected: &[String]) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let _ = expected;
+        if test_block_verify_fails() {
+            Err("Simulated block verification failure (test)".to_string())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            verify_session_blocks_impl(expected)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = expected;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+fn verify_session_blocks_impl(expected: &[String]) -> Result<(), String> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    let hosts_path = crate::windows_hosts::DEFAULT_HOSTS_PATH;
+    #[cfg(target_os = "macos")]
+    let hosts_path = "/etc/hosts";
+    // macOS: the helper daemon owns the authoritative blocked set; a live
+    // helper's answer counts toward verification. Windows has no helper.
+    #[cfg(target_os = "macos")]
+    let helper_domains: Vec<String> = match send_helper_socket_command(r#"{"command":"status"}"#) {
+        Ok(resp) => serde_json::from_str::<serde_json::Value>(&resp)
+            .ok()
+            .and_then(|v| {
+                v.get("domains").and_then(|d| d.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|d| d.as_str().map(str::to_string))
+                        .collect()
+                })
+            })
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    #[cfg(target_os = "windows")]
+    let helper_domains: Vec<String> = Vec::new();
+
+    let mut missing: Vec<String> = expected.to_vec();
+    for attempt in 0..2u8 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let hosts = std::fs::read_to_string(hosts_path).unwrap_or_default();
+        missing = expected
+            .iter()
+            .filter(|domain| {
+                let needle = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+                !hosts_section_contains(&hosts, domain)
+                    && !helper_domains.iter().any(|held| {
+                        held.trim().trim_end_matches('.').to_ascii_lowercase() == needle
+                    })
+            })
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            log::info!(
+                "[VERIFY] All {} session-blocked domains read back cleanly.",
+                expected.len()
+            );
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "Website blocking did not reach the system state: {}",
+        missing.join(", ")
+    ))
 }
 
 // ============================================================================
@@ -1694,5 +2218,61 @@ mod tests {
 
         // Empty blocklist must stay empty (never inject canary domains when nothing is blocked).
         assert!(expand_user_domains_for_hosts(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn hosts_section_contains_reads_only_preelock_section_tokens() {
+        let hosts = format!(
+            "127.0.0.1 localhost\n{start}\n127.0.0.1 github.com\n::1 www.github.com\n# {end} note github.com\n{end}\n127.0.0.1 evil.example\n",
+            start = HOSTS_START_MARKER,
+            end = HOSTS_END_MARKER,
+        );
+        assert!(hosts_section_contains(&hosts, "github.com"));
+        assert!(hosts_section_contains(&hosts, "GITHUB.com."));
+        // The www expansion the helper writes counts for the apex domain.
+        assert!(hosts_section_contains(&hosts, "github.com") && hosts.contains("www.github.com"));
+        // Outside the marked section, inside a comment, or a lookalike
+        // suffix must never satisfy verification.
+        assert!(!hosts_section_contains(&hosts, "evil.example"));
+        assert!(!hosts_section_contains(&hosts, "notgithub.com"));
+        assert!(!hosts_section_contains(&hosts, "githubx.com"));
+        // Empty domain is vacuously satisfied (nothing to verify).
+        assert!(hosts_section_contains(&hosts, ""));
+        // No section at all: nothing is blocked anywhere.
+        assert!(!hosts_section_contains(
+            "127.0.0.1 localhost\n",
+            "github.com"
+        ));
+    }
+
+    #[test]
+    fn owner_lease_dedups_unchanged_policy_and_renews_on_interval() {
+        reset_owners();
+        let doms = vec!["reddit.com".to_string()];
+        let base_lease = current_epoch_secs() + 1800;
+        let (_, changed1, renew1) =
+            remember_owner_with_lease("session", &doms, None, Some(base_lease));
+        assert!(changed1);
+        assert!(!renew1);
+
+        // A 1-second tick advancing the lease by < 30 s must NOT trigger a full
+        // policy reapply or immediate renew storm.
+        let (_, changed2, renew2) =
+            remember_owner_with_lease("session", &doms, None, Some(base_lease + 1));
+        assert!(!changed2);
+        assert!(!renew2);
+
+        // Advancing the lease by >= 30 s triggers lightweight lease renewal
+        // without marking policy_changed.
+        let (_, changed3, renew3) =
+            remember_owner_with_lease("session", &doms, None, Some(base_lease + 35));
+        assert!(!changed3);
+        assert!(renew3);
+
+        // Timed app lock with longer horizon wins max_owner_lease.
+        let (_, _, _) =
+            remember_owner_with_lease("app_lock", &doms, None, Some(base_lease + 86_400));
+        assert_eq!(max_owner_lease(), Some(base_lease + 86_400));
+        reset_owners();
     }
 }

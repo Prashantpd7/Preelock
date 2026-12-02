@@ -1,9 +1,9 @@
-import { beforeEach, describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { AppLayout } from '../layouts/AppLayout';
 import { useAppStore } from '../state/store';
-import { emptySnapshot } from '../services/api';
+import { api, emptySnapshot } from '../services/api';
 
 beforeEach(() => {
   useAppStore.setState({
@@ -41,13 +41,8 @@ describe('AppLayout navigation', () => {
   });
 
   it('renders the power button in the sidebar and toggles power on click', async () => {
-    let executedAction: unknown = null;
-    useAppStore.setState({
-      execute: async (action) => {
-        executedAction = action;
-        return true;
-      },
-    });
+    const togglePower = vi.fn().mockResolvedValue(true);
+    useAppStore.setState({ togglePower });
 
     const { unmount } = render(
       <MemoryRouter initialEntries={['/']}>
@@ -61,12 +56,15 @@ describe('AppLayout navigation', () => {
     expect(screen.getByText('Preelock On')).toBeInTheDocument();
 
     button.click();
-    expect(executedAction).toEqual({ type: 'toggle_power' });
+    await waitFor(() => {
+      expect(togglePower).toHaveBeenCalledTimes(1);
+    });
     unmount();
   });
 
-  it('applies dimmed and inert state when preelock is powered off', () => {
+  it('applies dimmed and inert state to non-Settings views while keeping Settings and escape banners accessible when powered off', () => {
     useAppStore.setState({
+      isEngineDown: true,
       data: {
         ...structuredClone(emptySnapshot),
         preferences: {
@@ -78,7 +76,7 @@ describe('AppLayout navigation', () => {
     });
 
     const { container, unmount } = render(
-      <MemoryRouter initialEntries={['/']}>
+      <MemoryRouter initialEntries={['/settings']}>
         <AppLayout />
       </MemoryRouter>,
     );
@@ -91,11 +89,62 @@ describe('AppLayout navigation', () => {
     expect(button).toHaveClass('is-off');
     expect(screen.getByText('Preelock Off')).toBeInTheDocument();
 
-    const sidebarTop = container.querySelector('.sidebar-top');
+    const dashboardLink = screen.getByRole('link', { name: 'Dashboard' });
+    const settingsLink = screen.getByRole('link', { name: 'Settings' });
+    const mainPages = container.querySelector('.main-pages-powered-off');
     const mainShell = container.querySelector('.main-shell');
-    expect(sidebarTop).toHaveAttribute('inert');
-    expect(mainShell).toHaveAttribute('inert');
+    const engineBanner = container.querySelector('.background-engine-banner');
 
+    expect(dashboardLink).toHaveAttribute('inert');
+    expect(settingsLink).not.toHaveAttribute('inert');
+    expect(mainPages).toHaveAttribute('inert');
+    expect(mainShell).not.toHaveAttribute('inert');
+    expect(engineBanner).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Cancel stuck session' }),
+    ).not.toBeDisabled();
+
+    unmount();
+  });
+
+  it('offers engine-free session-only escapes on the engine-down banner', async () => {
+    const clearSessionBlocks = vi.fn().mockResolvedValue(true);
+    const cancelStuckSession = vi.fn().mockResolvedValue(true);
+    // While the engine is down, every snapshot poll fails with a timeout:
+    // reproduce that so the banner stays up for the duration of the test
+    // (a success would clear isEngineDown mid-run, which is real behaviour
+    // the other test in engineDown.test.ts already covers).
+    vi.spyOn(api, 'snapshot').mockRejectedValue(
+      new Error('Snapshot timed out after 10s'),
+    );
+    useAppStore.setState({
+      isEngineDown: true,
+      clearSessionBlocks,
+      cancelStuckSession,
+    });
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+    const clearButton = screen.getByRole('button', {
+      name: 'Clear session blocks',
+    });
+    const cancelButton = screen.getByRole('button', {
+      name: 'Cancel stuck session',
+    });
+    expect(clearButton).toBeInTheDocument();
+    expect(cancelButton).toBeInTheDocument();
+    // The two escapes disable each other while one is in flight, so drive
+    // them one at a time.
+    fireEvent.click(cancelButton);
+    await waitFor(() => {
+      expect(cancelStuckSession).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(clearButton);
+    await waitFor(() => {
+      expect(clearSessionBlocks).toHaveBeenCalledTimes(1);
+    });
     unmount();
   });
 });

@@ -19,7 +19,6 @@
         >
       </button>
     </header>
-    <p id="incognito-warning" class="incognito-warn" role="status" hidden></p>
     <div id="pair-view" class="pair-card" hidden>
       <button
         id="pair-close"
@@ -62,32 +61,31 @@
       </form>
       <p id="pair-status" class="warn" role="status" hidden></p>
     </div>
-    <section
-      id="youtube-controls"
-      class="yt-controls"
-      aria-labelledby="yt-controls-heading"
-    >
-      <div class="yt-controls-header">
-        <h2 id="yt-controls-heading">YouTube Controls</h2>
-        <div class="yt-controls-meta">
-          <span id="yt-active-count" class="yt-count" hidden></span>
-          <button id="yt-reset" type="button" class="yt-reset" hidden>
-            Reset
-          </button>
-        </div>
+    <section id="controls-section" class="controls-section">
+      <div id="incognito-warning" class="incognito-card" role="status" hidden>
+        <span class="incognito-card-title">Allow in Incognito</span>
+        <button
+          id="incognito-enable-btn"
+          type="button"
+          class="incognito-enable-btn"
+        >
+          Enable
+        </button>
       </div>
-      <div id="yt-groups" class="yt-groups"></div>
-    </section>
-    <section
-      id="website-controls"
-      class="ws-controls"
-      aria-labelledby="ws-controls-heading"
-    >
-      <div class="yt-controls-header">
-        <h2 id="ws-controls-heading">Website Controls</h2>
-        <span id="ws-active-count" class="yt-count" hidden></span>
+      <div id="controls-list" class="controls-list"></div>
+      <div class="desktop-download">
+        <p class="desktop-download-text">
+          Get Preelock on your computer for app locks &amp; deep focus.
+        </p>
+        <a
+          id="desktop-download-btn"
+          class="desktop-download-btn"
+          href="https://preelock.vercel.app/#/download"
+          target="_blank"
+          rel="noopener noreferrer"
+          >Download</a
+        >
       </div>
-      <div id="ws-list" class="ws-list"></div>
     </section>
     <script src="youtube-controls.js"></script>
     <script src="popup.js" type="module"></script>

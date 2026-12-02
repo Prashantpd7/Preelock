@@ -9,6 +9,10 @@ use crate::{
 };
 use std::path::Path;
 
+/// How long a session waits in `Preparing` for the browser extension to
+/// acknowledge rule installation before surfacing a visible failure.
+const PREPARING_ACK_TIMEOUT_MS: i64 = 15_000;
+
 pub struct Engine {
     db: Database,
     data_dir: std::path::PathBuf,
@@ -519,6 +523,103 @@ pub fn compute_session_native_domains(
     }
 }
 
+/// Extra grace added to every OS-level block lease (5 minutes). The engine
+/// renews active leases periodically while running; if the engine dies, the
+/// helper/startup sweep waits until the block's own end time plus this grace
+/// before dropping it — never dropping a live timed lock or session early.
+const BLOCK_LEASE_GRACE_SECS: u64 = 300;
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn session_strict_until(
+    sessions: &[crate::models::Session],
+    has_active_strict: bool,
+    now_ms: i64,
+) -> Option<u64> {
+    if !has_active_strict {
+        return None;
+    }
+    let now_secs = (now_ms / 1000).max(0) as u64;
+    sessions
+        .iter()
+        .find(|s| {
+            (s.focus.mode == crate::focus::Mode::Strict || !s.allow_pause)
+                && matches!(s.status, Status::Running | Status::Preparing)
+        })
+        .and_then(|s| {
+            s.deadline_ms
+                .map(|d| (d / 1000).max(0) as u64)
+                .or_else(|| Some(now_secs.saturating_add(s.remaining_ms / 1000)))
+        })
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn session_lease_until(session: &crate::models::Session, now_ms: i64) -> u64 {
+    let now_secs = (now_ms / 1000).max(0) as u64;
+    let remaining_end = now_secs.saturating_add(session.remaining_ms / 1000);
+    let deadline_end = session
+        .deadline_ms
+        .map(|d| (d / 1000).max(0) as u64)
+        .unwrap_or(remaining_end);
+    deadline_end
+        .max(remaining_end)
+        .saturating_add(BLOCK_LEASE_GRACE_SECS)
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn app_lock_lease_until(
+    app_locks: &[crate::applocks::AppLock],
+    allowances: &[crate::allowances::Allowance],
+    usage: &[crate::models::ScreenTimeBucket],
+    day_ms: i64,
+    now_ms: i64,
+) -> Option<u64> {
+    let now_secs = (now_ms / 1000).max(0) as u64;
+    let mut max_end_secs: Option<u64> = None;
+    for lock in app_locks {
+        if !crate::applocks::is_enforced(lock, usage, day_ms, now_ms) {
+            continue;
+        }
+        let end_secs = match lock.rule {
+            crate::applocks::LockRule::Timed { ends_at_ms } => (ends_at_ms / 1000).max(0) as u64,
+            crate::applocks::LockRule::DailyLimit { .. } => {
+                (day_ms.saturating_add(86_400_000) / 1000).max(0) as u64
+            }
+        };
+        max_end_secs = Some(max_end_secs.map_or(end_secs, |m| m.max(end_secs)));
+    }
+    if !crate::allowances::exhausted_site_rules(allowances, now_ms).is_empty() {
+        let allowance_end = now_secs.saturating_add(86_400);
+        max_end_secs = Some(max_end_secs.map_or(allowance_end, |m| m.max(allowance_end)));
+    }
+    max_end_secs.map(|end| end.max(now_secs).saturating_add(BLOCK_LEASE_GRACE_SECS))
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn adult_block_lease_until(
+    adult_block: &crate::adult_block::AdultBlock,
+    now_ms: i64,
+) -> Option<u64> {
+    if !adult_block.enabled {
+        return None;
+    }
+    let now_secs = (now_ms / 1000).max(0) as u64;
+    let base_end = adult_block
+        .ends_at_ms
+        .map(|ms| ((ms / 1000).max(0) as u64).max(now_secs))
+        .unwrap_or_else(|| now_secs.saturating_add(86_400));
+    Some(base_end.saturating_add(BLOCK_LEASE_GRACE_SECS))
+}
+
+/// Whether `session` is an active, healthy session whose timer has started
+/// and has no start/preparing error (as opposed to `Preparing` with no timer,
+/// a phantom session without `started_at`, or an errored session).
+pub fn is_healthy_active_session(session: &crate::models::Session) -> bool {
+    matches!(session.status, Status::Running | Status::Paused)
+        && session.started_at.is_some()
+        && session.preparing_error.is_none()
+        && session.remaining_ms > 0
+}
+
 impl Engine {
     #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -594,6 +695,34 @@ impl Engine {
                 s.status,
                 Status::Running | Status::Preparing | Status::Paused
             );
+            let is_stuck_phantom = (s.status == Status::Preparing
+                && (s.preparing_error.is_some()
+                    || s.preparing_since_ms.is_none_or(|since| {
+                        recovery_now.saturating_sub(since) >= PREPARING_ACK_TIMEOUT_MS
+                    })))
+                || (matches!(s.status, Status::Running | Status::Paused)
+                    && s.preparing_error.is_some());
+            if is_stuck_phantom {
+                s.status = Status::Interrupted;
+                s.ended_at = Some(recovery_now);
+                s.deadline_ms = None;
+                s.grace_until_ms = None;
+                s.preparing_since_ms = None;
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = false;
+                s.extension_bypassed = false;
+                s.attention.state = State::Idle;
+                s.attention.reason = "Stuck session cleared on startup".into();
+                s.report.active_app.clear();
+                s.report.camera_status = "off".into();
+                s.report.enforcement = "Released after startup recovery".into();
+                s.report.event(
+                    recovery_now,
+                    "stuck_session_cleared",
+                    "Stuck or phantom session did not finish starting before restart and was cleared.",
+                );
+                continue;
+            }
             // Frozen wall time pauses while the engine is down. Its
             // productive remaining_ms is a separate target, so re-anchor
             // the wall timer from the last durable checkpoint.
@@ -1213,6 +1342,10 @@ impl Engine {
                 s.status = Status::Interrupted;
                 s.ended_at = Some(clock::now());
                 s.deadline_ms = None;
+                s.preparing_since_ms = None;
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = false;
+                s.extension_bypassed = false;
                 s.attention.state = State::EmergencyExit;
                 s.attention.reason = "User quit and released restrictions".into();
                 s.report.enforcement = "Released on quit".into();
@@ -1405,6 +1538,18 @@ impl Engine {
         if self.native && !crate::privileged_helper::is_helper_installed() {
             return Err("Privileged Blocking Helper is required to start a session. Install helper before starting this session.".into());
         }
+        // Validate-first preflight (the user rule: an error here means the
+        // session is NOT going to start, so blocking must never apply —
+        // this runs before anything is persisted or applied).
+        // macOS: one bounded 3 s helper status round-trip — installed but
+        // wedged is exactly the engine-down trap this closes. Windows:
+        // hosts writability fails the start; firewall stays non-fatal as
+        // today (the read-back in commit() verifies hosts, never netsh).
+        if self.native && s.focus.network_required() {
+            crate::privileged_helper::preflight_blocking_backend().map_err(|error| {
+                format!("{error} Nothing was blocked and the session was not started.")
+            })?;
+        }
         if s.focus.activity_consent && (!self.native || !platform::supported()) {
             return Err("Native application restrictions are unavailable on this platform.".into());
         }
@@ -1463,6 +1608,15 @@ impl Engine {
                 Status::Running | Status::Paused | Status::Preparing
             )
         })
+    }
+    /// True only when the engine is healthy (not globally paused, not failed,
+    /// holds the authoritative lock) and at least one healthy active session is
+    /// live (Running or Paused, timer started, remaining time > 0, and no error).
+    pub fn has_healthy_active(&self) -> bool {
+        if self.is_paused() || self.failed.is_some() || !self.owns_engine_lock() {
+            return false;
+        }
+        self.data.sessions.iter().any(is_healthy_active_session)
     }
     /// True while a strict focus session is live (Running, Paused or
     /// Preparing). Browser connection management — extension
@@ -1690,7 +1844,24 @@ impl Engine {
         result
     }
 
+    /// Best-effort enforcement sync used by every non-start caller (ticks,
+    /// recovery, mutations). Block failures are surfaced to the log, never
+    /// silently discarded, but they must not change session timing.
     fn publish(&self) {
+        if let Err(error) = self.publish_state() {
+            log::warn!("[PUBLISH] Enforcement update incomplete: {error}");
+        }
+    }
+    /// The enforcement body. Returns the domains actually applied under
+    /// owner `"session"` so the start path can read them back
+    /// (apply-verify-persist in `commit()`); `Err` is reserved for
+    /// session-owner apply failures — app-lock, adult-block and firewall
+    /// failures stay non-fatal, exactly as they were while discarded.
+    fn publish_state(&self) -> Result<Vec<String>, String> {
+        #[allow(unused_mut)]
+        let mut session_applied: Vec<String> = Vec::new();
+        #[allow(unused_mut)]
+        let mut session_error: Option<String> = None;
         let now = clock::now();
         let day_ms = crate::screen_time::local_day_start_ms(now);
 
@@ -1711,7 +1882,8 @@ impl Engine {
         // 2. Early return if Preelock is paused (power toggle off)
         if self.is_paused() {
             if let Some(b) = &self.bridge {
-                b.set_adult_block_enabled(adult_block_enabled);
+                b.set_paused(true);
+                b.set_adult_block_enabled(false);
                 b.publish(None);
                 b.set_screen_time_blocked_rules(&[], &[]);
                 b.set_connection_locked(false);
@@ -1719,11 +1891,13 @@ impl Engine {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if !cfg!(test) {
                 let _ = crate::dns_proxy::handle_policy_update(None);
-                let _ = crate::privileged_helper::clear_block("session");
-                let _ = crate::privileged_helper::clear_block("app_lock");
-                let _ = crate::privileged_helper::clear_block("adult_block");
+                for owner in ["session", "app_lock", "adult_block"] {
+                    if let Err(error) = crate::privileged_helper::clear_block(owner) {
+                        log::warn!("[PUBLISH] Paused: could not clear {owner} blocks: {error}");
+                    }
+                }
             }
-            return;
+            return Ok(Vec::new());
         }
 
         // 3. Evaluate active focus session policy (if any)
@@ -1749,7 +1923,9 @@ impl Engine {
                             s.remaining_ms
                         },
                     );
-                    if let Some(b) = &self.bridge {
+                    if s.extension_bypassed {
+                        p.clear_browsers();
+                    } else if let Some(b) = &self.bridge {
                         if !p.browsers().is_empty() {
                             let target_connected =
                                 p.browsers().iter().any(|id| b.status_for(id).connected);
@@ -1770,6 +1946,7 @@ impl Engine {
 
         // 4. Sync browser bridge if extension is connected
         if let Some(b) = &self.bridge {
+            b.set_paused(false);
             b.set_adult_block_enabled(adult_block_enabled);
             let rule_causes = self.extra_blocked_causes(now);
             b.set_screen_time_blocked_rules(&screen_time_sites, &rule_causes);
@@ -1791,10 +1968,27 @@ impl Engine {
             app_lock_domains.sort();
             app_lock_domains.dedup();
 
-            if !app_lock_domains.is_empty() {
-                let _ = crate::privileged_helper::apply_block("app_lock", &app_lock_domains, None);
+            let app_lock_lease = app_lock_lease_until(
+                &self.data.app_locks,
+                &self.data.allowances,
+                &self.data.screen_time_usage,
+                day_ms,
+                now,
+            );
+            let app_lock_result = if !app_lock_domains.is_empty() {
+                crate::privileged_helper::apply_block_with_lease(
+                    "app_lock",
+                    &app_lock_domains,
+                    None,
+                    app_lock_lease,
+                )
             } else {
-                let _ = crate::privileged_helper::clear_block("app_lock");
+                crate::privileged_helper::clear_block("app_lock")
+            };
+            if let Err(error) = app_lock_result {
+                // Independent owner: a failure here must never abort a
+                // session start — it only ever governed app locks.
+                log::warn!("[PUBLISH] App-lock enforcement incomplete: {error}");
             }
 
             // B. Manage Focus Session Blocking
@@ -1810,12 +2004,16 @@ impl Engine {
                         .map(|s| s.focus.has_youtube_rules())
                         .unwrap_or(false);
                     let browser_connected = if let Some(s) = active_session {
-                        let target = if s.focus.browser_app.is_empty() {
-                            ""
+                        if s.extension_bypassed {
+                            false
                         } else {
-                            &s.focus.browser_app
-                        };
-                        self.browser_status_for(target).connected
+                            let target = if s.focus.browser_app.is_empty() {
+                                ""
+                            } else {
+                                &s.focus.browser_app
+                            };
+                            self.browser_status_for(target).connected
+                        }
                     } else {
                         false
                     };
@@ -1827,28 +2025,31 @@ impl Engine {
                         browser_connected,
                     );
 
-                    let strict_until = if self.has_active_strict() {
-                        let now_secs = (now / 1000).max(0) as u64;
-                        self.data
-                            .sessions
-                            .iter()
-                            .find(|s| {
-                                (s.focus.mode == crate::focus::Mode::Strict || !s.allow_pause)
-                                    && matches!(s.status, Status::Running)
-                            })
-                            .and_then(|s| {
-                                s.deadline_ms.map(|d| (d / 1000).max(0) as u64).or_else(|| {
-                                    Some(now_secs.saturating_add(s.remaining_ms / 1000))
-                                })
-                            })
-                    } else {
-                        None
-                    };
+                    let strict_until =
+                        session_strict_until(&self.data.sessions, self.has_active_strict(), now);
+                    let session_lease = active_session.map(|s| session_lease_until(s, now));
 
+                    // The user rule: OS-level blocking applies only once the
+                    // session has actually started. A Preparing session is
+                    // waiting for browser-rule acknowledgement, so it gets
+                    // browser rules only — no hosts/PF/netsh session blocks
+                    // until it reaches Running.
+                    let os_session_running =
+                        active_session.is_some_and(|s| s.status == Status::Running);
                     if !allow {
                         // Blocklist mode session: apply blocked domains to helper under owner "session"
-                        let _ =
-                            crate::privileged_helper::apply_block("session", &doms, strict_until);
+                        if os_session_running {
+                            if let Err(error) = crate::privileged_helper::apply_block_with_lease(
+                                "session",
+                                &doms,
+                                strict_until,
+                                session_lease,
+                            ) {
+                                session_error = Some(format!("Website blocking failed: {error}"));
+                            } else {
+                                session_applied.extend(doms.iter().cloned());
+                            }
+                        }
 
                         // DNS proxy also blocks these plus independent app locks
                         for d in &app_lock_domains {
@@ -1866,18 +2067,29 @@ impl Engine {
                             }
                         }
                         if !distraction_blocks.is_empty() {
-                            let _ = crate::privileged_helper::apply_block(
-                                "session",
-                                &distraction_blocks,
-                                strict_until,
-                            );
-                        } else {
-                            let _ = crate::privileged_helper::clear_block("session");
+                            if os_session_running {
+                                if let Err(error) = crate::privileged_helper::apply_block_with_lease(
+                                    "session",
+                                    &distraction_blocks,
+                                    strict_until,
+                                    session_lease,
+                                ) {
+                                    session_error =
+                                        Some(format!("Website blocking failed: {error}"));
+                                } else {
+                                    session_applied.extend(distraction_blocks.iter().cloned());
+                                }
+                            }
+                        } else if let Err(error) = crate::privileged_helper::clear_block("session")
+                        {
+                            log::warn!("[PUBLISH] Could not clear stale session blocks: {error}");
                         }
-                        crate::privileged_helper::enforce_allowlist_browser_tabs(
-                            &doms,
-                            session_has_yt && browser_connected,
-                        );
+                        if os_session_running {
+                            crate::privileged_helper::enforce_allowlist_browser_tabs(
+                                &doms,
+                                session_has_yt && browser_connected,
+                            );
+                        }
 
                         let extra: std::collections::HashSet<String> =
                             app_lock_domains.iter().cloned().collect();
@@ -1889,7 +2101,9 @@ impl Engine {
                 }
                 None => {
                     // No active session: clear "session" owner rules
-                    let _ = crate::privileged_helper::clear_block("session");
+                    if let Err(error) = crate::privileged_helper::clear_block("session") {
+                        log::warn!("[PUBLISH] Could not clear session blocks: {error}");
+                    }
                     (app_lock_domains.clone(), false)
                 }
             };
@@ -1904,13 +2118,18 @@ impl Engine {
                 } else {
                     None
                 };
-                let _ = crate::privileged_helper::apply_block(
+                let adult_lease = adult_block_lease_until(&self.data.adult_block, now);
+                if let Err(error) = crate::privileged_helper::apply_block_with_lease(
                     "adult_block",
                     crate::adult_block::all_adult_domains(),
                     strict_until,
-                );
-            } else {
-                let _ = crate::privileged_helper::clear_block("adult_block");
+                    adult_lease,
+                ) {
+                    // Independent owner: non-fatal for the session start.
+                    log::warn!("[PUBLISH] Adult-block enforcement incomplete: {error}");
+                }
+            } else if let Err(error) = crate::privileged_helper::clear_block("adult_block") {
+                log::warn!("[PUBLISH] Could not clear adult-block rules: {error}");
             }
 
             let should_activate_native_dns =
@@ -1927,6 +2146,14 @@ impl Engine {
             } else {
                 let _ = crate::dns_proxy::handle_policy_update(None);
             }
+        }
+        #[cfg(test)]
+        if crate::privileged_helper::test_block_apply_fails() {
+            session_error = Some("Simulated block apply failure (test)".to_string());
+        }
+        match session_error {
+            None => Ok(session_applied),
+            Some(error) => Err(error),
         }
     }
     /// Manual refresh of the browser bridge and enforcement state.
@@ -2516,12 +2743,28 @@ impl Engine {
                 s.status = Status::Interrupted;
                 s.ended_at = Some(clock::now());
                 s.deadline_ms = None;
+                s.preparing_since_ms = None;
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = false;
+                s.extension_bypassed = false;
                 s.report.enforcement = "Released after error".into();
                 s.attention.state = State::Recovering;
                 s.attention.reason = message.into();
                 s.report.event(clock::now(), "storage_failure", message);
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if !cfg!(test) {
+            let _ = crate::privileged_helper::clear_block("session");
+        }
+        self.publish();
+        let _ = self.db.save(&self.data);
+        let _ = crate::lifecycle::write_session_checkpoint(
+            &self.lifecycle_path,
+            crate::lifecycle::current_boot_id(),
+            crate::lifecycle::ending(),
+            None,
+        );
     }
     /// M5: `wake_gap` is true only for the first tick after a long
     /// tick gap (sleep / long suspension, see `tick()`). The
@@ -2627,6 +2870,9 @@ impl Engine {
             Some(Action::StartSession { id } | Action::ResumeSession { id }) => Some(id.clone()),
             _ => None,
         };
+        // `start` moves into the sample-anchor block below; the save site
+        // still needs to know this commit starts/resumes a session.
+        let starting = start.is_some();
         if let Some(action) = action {
             sessions::apply(&mut next, action, now)?;
         }
@@ -2665,6 +2911,8 @@ impl Engine {
                 .session_browsers()
                 .iter()
                 .any(|id| self.browser_status_for(id).connected);
+            let force_preparing =
+                cfg!(debug_assertions) && std::env::var_os("PREELOCK_FORCE_PREPARING").is_some();
             if cfg!(test) && s.focus.network_required() && has_connected_browser {
                 s.started_at = self
                     .data
@@ -2675,10 +2923,14 @@ impl Engine {
                 s.status = Status::Preparing;
                 s.attention.state = State::Preparing;
                 s.deadline_ms = None;
+                s.preparing_since_ms = Some(now);
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = true;
+                s.extension_bypassed = false;
                 s.report.enforcement = "Waiting for browser rule acknowledgement".into();
             } else if s.focus.network_required()
                 && has_connected_browser
-                && !cfg!(target_os = "macos")
+                && (!cfg!(target_os = "macos") || force_preparing)
             {
                 s.started_at = self
                     .data
@@ -2689,9 +2941,19 @@ impl Engine {
                 s.status = Status::Preparing;
                 s.attention.state = State::Preparing;
                 s.deadline_ms = None;
+                s.preparing_since_ms = Some(now);
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = true;
+                s.extension_bypassed = false;
                 s.report.enforcement = "Waiting for browser rule acknowledgement".into();
             } else {
                 s.status = Status::Running;
+                s.preparing_since_ms = None;
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = false;
+                s.extension_bypassed = false;
+                s.preparing_had_connected_browser = false;
+                s.extension_bypassed = false;
                 s.started_at.get_or_insert(now);
                 s.deadline_ms = if s.focus.attention.enabled {
                     None
@@ -2722,6 +2984,10 @@ impl Engine {
                 s.status,
                 Status::Completed | Status::Ended | Status::Interrupted | Status::Paused
             ) {
+                s.preparing_since_ms = None;
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = false;
+                s.extension_bypassed = false;
                 s.report.enforcement = if s.focus.network_required() {
                     "Native monitoring stopped; browser cleanup requested"
                 } else {
@@ -2746,7 +3012,45 @@ impl Engine {
                     s.durability.last_checkpoint_at_ms = Some(now);
                 }
             }
+            // Apply-verify-persist for a session this commit starts or
+            // resumes — the user rule: a session is persisted only after
+            // its OS blocks have actually been applied and read back.
+            // On any failure the attempt is rolled back and Err returns:
+            // the session never reaches the DB, so there is no phantom to
+            // resume, the helper has nothing to re-apply on restart, and
+            // quit() is not held open. (Publish here runs with the next
+            // state swapped in, so every policy helper sees exactly what
+            // would be persisted.)
+            let mut save_rollback: Option<Snapshot> = None;
+            if starting {
+                let previous = std::mem::replace(&mut self.data, next.clone());
+                let outcome = self
+                    .publish_state()
+                    .and_then(|applied| crate::privileged_helper::verify_session_blocks(&applied));
+                if let Err(error) = outcome {
+                    if !cfg!(test) {
+                        let _ = crate::privileged_helper::clear_block("session");
+                    }
+                    self.data = previous;
+                    // Best-effort restoration of the pre-attempt owners.
+                    self.publish();
+                    return Err(format!(
+                        "{error} Nothing was blocked and the session was not started."
+                    ));
+                }
+                save_rollback = Some(previous);
+            }
             if let Err(e) = self.db.save(&next) {
+                if let Some(previous) = save_rollback {
+                    // Blocks were applied and verified but the save died:
+                    // undo the attempt — a live row in the DB must be the
+                    // only thing ever holding blocks.
+                    if !cfg!(test) {
+                        let _ = crate::privileged_helper::clear_block("session");
+                    }
+                    self.data = previous;
+                    self.publish();
+                }
                 self.fail_open(&e);
                 return Err(e);
             }
@@ -3114,6 +3418,10 @@ impl Engine {
                     complete_notified: false,
                     inactivity_notified: false,
                     break_notified: false,
+                    preparing_since_ms: None,
+                    preparing_error: None,
+                    preparing_had_connected_browser: false,
+                    extension_bypassed: false,
                 };
                 session.report.event(
                     now,
@@ -3280,6 +3588,10 @@ impl Engine {
                 complete_notified: false,
                 inactivity_notified: false,
                 break_notified: false,
+                preparing_since_ms: None,
+                preparing_error: None,
+                preparing_had_connected_browser: false,
+                extension_bypassed: false,
             };
             session.report.event(
                 now,
@@ -4147,7 +4459,8 @@ impl Engine {
             s.policy_applied = true;
         }
         let native_dns_active = !cfg!(test) && cfg!(target_os = "macos");
-        let fail_closed = !native_dns_active
+        let fail_closed = !s.extension_bypassed
+            && !native_dns_active
             && !s.focus.browser_app.is_empty()
             && matches!(
                 crate::tamper::classify_browser(
@@ -4178,49 +4491,75 @@ impl Engine {
         // Step 8: frontmost-sample facts for allowance accrual,
         // captured inside the sample block below (empty when the
         // session has no activity sampling).
-        if s.status == Status::Preparing {
-            s.attention.state = State::Preparing;
-        }
         let mut signals = Signals::default();
         let mut screen_allowance_changed = false;
         if s.status == Status::Preparing {
-            // Wait only for browsers that are actually connected; never stall
-            // waiting for an unconnected browser (native enforcement handles it).
             let any_connected = s
                 .focus
                 .session_browsers()
                 .iter()
                 .any(|id| self.browser_status_for(id).connected);
-            let connected_browsers_ready = s.focus.session_browsers().iter().all(|id| {
-                let b = self.browser_status_for(id);
-                !b.connected
-                    || (b.applied_id == s.id
-                        && b.error.is_empty()
-                        && !b.client_browser.is_empty()
-                        && browser::same_browser(id, &b.client_browser))
-            });
+            let connected_browsers_ready = any_connected
+                && s.focus.session_browsers().iter().all(|id| {
+                    let b = self.browser_status_for(id);
+                    !b.connected
+                        || (b.applied_id == s.id
+                            && b.error.is_empty()
+                            && !b.client_browser.is_empty()
+                            && browser::same_browser(id, &b.client_browser))
+                });
             if connected_browsers_ready {
                 s.status = Status::Running;
+                s.preparing_since_ms = None;
+                s.preparing_error = None;
+                s.preparing_had_connected_browser = false;
+                s.extension_bypassed = false;
+                s.preparing_had_connected_browser = false;
                 s.started_at.get_or_insert(now);
                 s.deadline_ms = if s.focus.attention.enabled {
                     None
                 } else {
                     Some(now.saturating_add(s.remaining_ms.min(i64::MAX as u64) as i64))
                 };
-                s.report.enforcement = if any_connected {
-                    "Browser filter acknowledged".into()
-                } else {
-                    "Native DNS blocking active".into()
-                };
+                s.report.enforcement = "Browser filter acknowledged".into();
                 s.report.event(
                     now,
                     "browser_activated",
-                    if any_connected {
-                        "Paired browser acknowledged installed request rules."
-                    } else {
-                        "Enforcing website blocking via native DNS proxy."
-                    },
+                    "Paired browser acknowledged installed request rules.",
                 );
+            } else {
+                let since = *s.preparing_since_ms.get_or_insert(now);
+                let browser_error = s.focus.session_browsers().iter().find_map(|id| {
+                    let b = self.browser_status_for(id);
+                    let trimmed = b.error.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                });
+                let timed_out = now.saturating_sub(since) >= PREPARING_ACK_TIMEOUT_MS;
+                if timed_out || browser_error.is_some() {
+                    let reason = if let Some(err) = browser_error {
+                        format!("Extension acknowledgement not received: {err}")
+                    } else if !any_connected {
+                        "Extension acknowledgement not received: browser extension disconnected."
+                            .into()
+                    } else {
+                        "Extension acknowledgement not received within 15 seconds.".into()
+                    };
+                    if s.preparing_error.as_deref() != Some(reason.as_str()) {
+                        s.report.event(now, "preparing_timeout", &reason);
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        if !cfg!(test) {
+                            let _ = crate::privileged_helper::clear_block("session");
+                        }
+                    }
+                    s.preparing_error = Some(reason.clone());
+                    s.report.enforcement = reason.clone();
+                    s.attention.state = State::Unknown;
+                    s.attention.reason = reason;
+                } else {
+                    s.preparing_error = None;
+                    s.attention.state = State::Preparing;
+                    s.report.enforcement = "Waiting for browser rule acknowledgement".into();
+                }
             }
         } else {
             // When the browser disconnects during a Running session, the session
@@ -4230,6 +4569,7 @@ impl Engine {
             // We do NOT drop to Preparing; that would pause the session.
             if !in_break
                 && !fail_closed
+                && !s.extension_bypassed
                 && s.focus.network_required()
                 && (!browser.connected || browser.applied_id != s.id || !browser.error.is_empty())
             {
@@ -4834,6 +5174,10 @@ impl Engine {
         if terminal {
             // Step 14: a finished session keeps no grace.
             s.grace_until_ms = None;
+            s.preparing_since_ms = None;
+            s.preparing_error = None;
+            s.preparing_had_connected_browser = false;
+            s.extension_bypassed = false;
             // Step 9: a finished or interrupted session ends any
             // break and discards unspent credit.
             crate::rewards::clear(s);
@@ -4869,7 +5213,9 @@ impl Engine {
             // Step 14: persist a grace expiry on this same tick, so
             // a kill right after grace ends resumes as Running
             // enforcement, never as a stale grace session.
-            || next.sessions[index].grace_until_ms != self.data.sessions[index].grace_until_ms;
+            || next.sessions[index].grace_until_ms != self.data.sessions[index].grace_until_ms
+            || next.sessions[index].preparing_since_ms != self.data.sessions[index].preparing_since_ms
+            || next.sessions[index].preparing_error != self.data.sessions[index].preparing_error;
         // Step 8: allowance usage is flushed at most every 5 s (the
         // same checkpoint cadence `commit` uses), so a crash loses
         // at most ~5 s of budget usage — and because usage is only
@@ -6406,6 +6752,178 @@ mod tests {
         assert_eq!(e.quit_decision(), crate::quit::QuitDecision::CloseUiOnly);
     }
     #[test]
+    fn preparing_times_out_after_15s_with_visible_status_and_surfaces_extension_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut e, id) = network_engine(dir.path());
+        e.execute(Action::StartSession { id: id.clone() }).unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Preparing);
+        assert!(e.data.sessions[0].preparing_since_ms.is_some());
+        assert!(e.data.sessions[0].preparing_error.is_none());
+
+        // Before 15 seconds, still waiting silently in Preparing.
+        e.tick().unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Preparing);
+        assert_eq!(e.data.sessions[0].attention.state, State::Preparing);
+        assert!(e.data.sessions[0].preparing_error.is_none());
+        assert_eq!(
+            e.data.sessions[0].report.enforcement,
+            "Waiting for browser rule acknowledgement"
+        );
+
+        // After 15 seconds without applied_id == id, Preparing surfaces the problem
+        // clearly instead of waiting silently.
+        e.data.sessions[0].preparing_since_ms = Some(clock::now() - PREPARING_ACK_TIMEOUT_MS - 1);
+        e.tick().unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Preparing);
+        assert_ne!(e.data.sessions[0].attention.state, State::Preparing);
+        let msg = e.data.sessions[0]
+            .preparing_error
+            .as_deref()
+            .expect("preparing_error should be set on timeout");
+        assert!(msg.contains("Extension acknowledgement not received"));
+        assert!(e.data.sessions[0]
+            .report
+            .enforcement
+            .contains("Extension acknowledgement not received"));
+        assert_eq!(
+            e.data.sessions[0]
+                .report
+                .events
+                .iter()
+                .filter(|ev| ev.kind == "preparing_timeout")
+                .count(),
+            1
+        );
+
+        // Additional ticks with the same error do not spam duplicate timeout events.
+        e.tick().unwrap();
+        assert_eq!(
+            e.data.sessions[0]
+                .report
+                .events
+                .iter()
+                .filter(|ev| ev.kind == "preparing_timeout")
+                .count(),
+            1
+        );
+
+        // When the extension heartbeat reports a DNR error, the real reason surfaces.
+        e.bridge.as_ref().unwrap().set_error(
+            TEST_CLIENT,
+            TEST_BROWSER,
+            "Rule with id 6 exceeded the 2KB memory limit",
+        );
+        e.tick().unwrap();
+        let err_msg = e.data.sessions[0]
+            .preparing_error
+            .as_deref()
+            .expect("preparing_error should surface browser error");
+        assert!(err_msg.contains("Extension acknowledgement not received"));
+        assert!(err_msg.contains("Rule with id 6 exceeded the 2KB memory limit"));
+
+        // If the extension later acknowledges cleanly, the session starts normally.
+        e.bridge
+            .as_ref()
+            .unwrap()
+            .acknowledge(TEST_CLIENT, TEST_BROWSER, &id);
+        e.tick().unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Running);
+        assert!(e.data.sessions[0].started_at.is_some());
+        assert!(e.data.sessions[0].preparing_error.is_none());
+        assert!(e.data.sessions[0].preparing_since_ms.is_none());
+        assert_eq!(
+            e.data.sessions[0].report.enforcement,
+            "Browser filter acknowledged"
+        );
+    }
+
+    #[test]
+    fn continue_without_extension_and_cancel_stuck_preparing_work_for_strict_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::open(&dir.path().join("test.sqlite")).unwrap();
+        e.bridge = Some(Bridge::test_bridge(dir.path()));
+        e.bridge
+            .as_ref()
+            .unwrap()
+            .acknowledge(TEST_CLIENT, TEST_BROWSER, "");
+        let state = e
+            .execute(Action::CreateSession {
+                title: "Strict Allowlist".into(),
+                minutes: 25,
+                allow_pause: false,
+                focus: FocusConfig {
+                    mode: Mode::Strict,
+                    domains: vec!["github.com".into()],
+                    youtube_block_entertainment: true,
+                    browser_app: TEST_BROWSER.into(),
+                    ..Default::default()
+                },
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let id = state.sessions[0].id.clone();
+
+        e.execute(Action::StartSession { id: id.clone() }).unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Preparing);
+        assert!(e.data.sessions[0].preparing_had_connected_browser);
+
+        // Timed out in Preparing -> surfaced error
+        e.data.sessions[0].preparing_since_ms = Some(clock::now() - PREPARING_ACK_TIMEOUT_MS - 1);
+        e.tick().unwrap();
+        assert!(e.data.sessions[0].preparing_error.is_some());
+
+        // ContinueWithoutExtension starts Running without fail-closing the browser
+        e.execute(Action::ContinueWithoutExtension { id: id.clone() })
+            .unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Running);
+        assert!(e.data.sessions[0].started_at.is_some());
+        assert!(e.data.sessions[0].extension_bypassed);
+        assert!(e.data.sessions[0].preparing_error.is_none());
+        e.tick().unwrap();
+        assert!(!e.data.sessions[0].browser_fail_closed);
+
+        // Second session: stuck in Preparing -> Cancel session (EndSession) ends cleanly
+        // even for Strict mode and clears any published browser policy.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut e2 = Engine::open(&dir2.path().join("test2.sqlite")).unwrap();
+        e2.bridge = Some(Bridge::test_bridge(dir2.path()));
+        e2.bridge
+            .as_ref()
+            .unwrap()
+            .acknowledge(TEST_CLIENT, TEST_BROWSER, "");
+        let state2 = e2
+            .execute(Action::CreateSession {
+                title: "Strict Cancel".into(),
+                minutes: 25,
+                allow_pause: false,
+                focus: FocusConfig {
+                    mode: Mode::Strict,
+                    domains: vec!["github.com".into()],
+                    browser_app: TEST_BROWSER.into(),
+                    ..Default::default()
+                },
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        let id2 = state2.sessions[0].id.clone();
+        e2.execute(Action::StartSession { id: id2.clone() })
+            .unwrap();
+        e2.data.sessions[0].preparing_since_ms = Some(clock::now() - PREPARING_ACK_TIMEOUT_MS - 1);
+        e2.tick().unwrap();
+        assert!(e2.data.sessions[0].preparing_error.is_some());
+
+        e2.execute(Action::EndSession {
+            id: id2,
+            password: None,
+            challenge_answer: None,
+        })
+        .unwrap();
+        assert_eq!(e2.data.sessions[0].status, Status::Ended);
+        assert!(!e2.has_active());
+    }
+    #[test]
     fn unsupported_os_deep_and_missing_camera_permission_fail_before_start() {
         let dir = tempfile::tempdir().unwrap();
         let mut e = Engine::open(&dir.path().join("test.sqlite")).unwrap();
@@ -6814,6 +7332,176 @@ mod tests {
         assert!(!bridge.connection_locked());
     }
 
+    fn guarded_session_focus() -> FocusConfig {
+        FocusConfig {
+            domains: vec!["github.com".into()],
+            browser_app: "com.google.Chrome".into(),
+            ..Default::default()
+        }
+    }
+
+    fn create_stoppable_session(e: &mut Engine, title: &str) -> String {
+        let created = e
+            .execute(Action::CreateSession {
+                title: title.into(),
+                minutes: 25,
+                allow_pause: true,
+                focus: guarded_session_focus(),
+                lock: Default::default(),
+                lock_password: None,
+            })
+            .unwrap();
+        created.sessions[0].id.clone()
+    }
+
+    #[test]
+    fn validate_first_preflight_failure_starts_nothing_and_blocks_nothing() {
+        // The user rule, first layer: a failing enforcement preflight
+        // returns before commit() — no session row goes live, no block
+        // is applied, and the real error reaches the frontend.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preflight.sqlite");
+        let mut e = Engine::open(&path).unwrap();
+        e.set_native_for_test(true);
+        let id = create_stoppable_session(&mut e, "Guarded");
+        crate::privileged_helper::set_test_block_failures(1);
+        let error = e
+            .execute(Action::StartSession { id: id.clone() })
+            .expect_err("a failing preflight must fail the start");
+        crate::privileged_helper::set_test_block_failures(0);
+        assert!(error.contains("Nothing was blocked and the session was not started"));
+        assert_eq!(e.data.sessions[0].status, Status::Ready);
+        let stored = crate::database::Database::open(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(stored.sessions[0].id, id);
+        assert_eq!(stored.sessions[0].status, Status::Ready);
+        assert!(!matches!(
+            stored.sessions[0].status,
+            Status::Running | Status::Preparing
+        ));
+    }
+
+    #[test]
+    fn apply_failure_rolls_back_and_never_persists_a_live_session() {
+        // Apply-verify-persist, second layer: blocks are applied BEFORE
+        // the save; if the apply fails the attempt is rolled back and the
+        // session never exists in the DB — no phantom to resume, no block
+        // to re-apply forever, quit() stays unblocked.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("applyfail.sqlite");
+        let mut e = Engine::open(&path).unwrap();
+        let id = create_stoppable_session(&mut e, "Roll me back");
+        crate::privileged_helper::set_test_block_failures(2);
+        let error = e
+            .execute(Action::StartSession { id })
+            .expect_err("a failing block apply must fail the start");
+        crate::privileged_helper::set_test_block_failures(0);
+        assert!(error.contains("Nothing was blocked and the session was not started"));
+        assert_eq!(e.data.sessions[0].status, Status::Ready);
+        let stored = crate::database::Database::open(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(!matches!(
+            stored.sessions[0].status,
+            Status::Running | Status::Preparing
+        ));
+        // A clean rollback is not the storage-error fail-open path.
+        assert!(e.failed.is_none());
+    }
+
+    #[test]
+    fn verification_failure_rolls_back_and_never_persists_a_live_session() {
+        // The read-back half: an apply that claims success but does not
+        // land in the system blocking state fails the start the same way.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("verifyfail.sqlite");
+        let mut e = Engine::open(&path).unwrap();
+        let id = create_stoppable_session(&mut e, "Verify me");
+        crate::privileged_helper::set_test_block_failures(4);
+        let error = e
+            .execute(Action::StartSession { id })
+            .expect_err("a failed read-back verification must fail the start");
+        crate::privileged_helper::set_test_block_failures(0);
+        assert!(error.contains("Nothing was blocked and the session was not started"));
+        let stored = crate::database::Database::open(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(!matches!(
+            stored.sessions[0].status,
+            Status::Running | Status::Preparing
+        ));
+        assert!(e.failed.is_none());
+    }
+
+    #[test]
+    fn block_leases_and_preparing_strict_until_respect_end_times_plus_grace() {
+        let now_ms = 1_700_000_000_000i64;
+        let now_secs = (now_ms / 1000) as u64;
+
+        // Preparing strict session gets a non-None strict_until and a lease with 5 min grace.
+        let mut prep = running_session("prep");
+        prep.status = Status::Preparing;
+        prep.remaining_ms = 25 * 60_000;
+        prep.deadline_ms = None;
+        prep.focus.mode = Mode::Strict;
+        prep.allow_pause = false;
+        assert_eq!(
+            session_strict_until(std::slice::from_ref(&prep), true, now_ms),
+            Some(now_secs + 1500)
+        );
+        assert_eq!(
+            session_lease_until(&prep, now_ms),
+            now_secs + 1500 + BLOCK_LEASE_GRACE_SECS
+        );
+
+        // Timed app lock (3 days out): lease must never be sooner than ends_at + 5 min grace.
+        let three_days_end = now_ms + 3 * 86_400_000;
+        let timed_lock = crate::applocks::AppLock {
+            id: "lock1".into(),
+            title: "3d Reddit".into(),
+            kind: crate::allowances::TargetKind::Site,
+            target: "reddit.com".into(),
+            rule: crate::applocks::LockRule::Timed {
+                ends_at_ms: three_days_end,
+            },
+            enabled: true,
+            strict: true,
+            created_at: now_ms,
+        };
+        assert_eq!(
+            app_lock_lease_until(&[timed_lock], &[], &[], now_ms, now_ms),
+            Some((three_days_end / 1000) as u64 + BLOCK_LEASE_GRACE_SECS)
+        );
+
+        // Adult block: timed uses ends_at + grace; indefinite uses 24h + grace (renewed on tick).
+        let timed_adult = crate::adult_block::AdultBlock {
+            enabled: true,
+            strict: true,
+            ends_at_ms: Some(now_ms + 7_200_000),
+            activating_until_ms: None,
+            created_at_ms: now_ms,
+        };
+        assert_eq!(
+            adult_block_lease_until(&timed_adult, now_ms),
+            Some(now_secs + 7200 + BLOCK_LEASE_GRACE_SECS)
+        );
+        let always_adult = crate::adult_block::AdultBlock {
+            enabled: true,
+            strict: false,
+            ends_at_ms: None,
+            activating_until_ms: None,
+            created_at_ms: now_ms,
+        };
+        assert_eq!(
+            adult_block_lease_until(&always_adult, now_ms),
+            Some(now_secs + 86_400 + BLOCK_LEASE_GRACE_SECS)
+        );
+    }
+
     #[test]
     fn forward_clock_jump_shifts_delay_and_preserves_remaining() {
         // Step 11: a forward wall-clock jump records a clock_jump
@@ -6923,6 +7611,10 @@ mod tests {
             complete_notified: false,
             inactivity_notified: false,
             break_notified: false,
+            preparing_since_ms: None,
+            preparing_error: None,
+            preparing_had_connected_browser: false,
+            extension_bypassed: false,
         }
     }
 
@@ -9522,5 +10214,156 @@ mod tests {
             },
         );
         assert_eq!(state, State::Unknown);
+    }
+
+    #[test]
+    fn fail_open_interrupts_live_session_saves_db_and_clears_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fail-open-test.sqlite");
+        let mut engine = Engine::open(&path).unwrap();
+        let mut session = running_session("FailOpenTest");
+        session.status = Status::Preparing;
+        session.preparing_since_ms = Some(clock::now());
+        session.preparing_error = Some("Stuck".into());
+        engine.data.sessions.push(session);
+        engine.db.save(&engine.data).unwrap();
+        engine.save_checkpoint().unwrap();
+
+        engine.fail_open("Disk full during save");
+
+        assert_eq!(engine.data.sessions[0].status, Status::Interrupted);
+        assert!(engine.data.sessions[0].ended_at.is_some());
+        assert!(engine.data.sessions[0].preparing_error.is_none());
+
+        let reloaded = crate::database::Database::open(&path)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(reloaded.sessions[0].status, Status::Interrupted);
+
+        let checkpoint = crate::lifecycle::read_checkpoint(&engine.lifecycle_path).unwrap();
+        assert_eq!(checkpoint.orderly, crate::lifecycle::ending());
+        assert!(checkpoint.active_session.is_none());
+    }
+
+    #[test]
+    fn paused_engine_clears_adult_block_and_marks_bridge_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paused-bridge.sqlite");
+        let mut engine = Engine::open(&path).unwrap();
+        engine.bridge = Some(Bridge::start_at_retries(dir.path(), 0, 1, 1).unwrap());
+        engine
+            .execute(Action::SetAdultBlock {
+                enabled: true,
+                strict: false,
+                minutes: None,
+            })
+            .unwrap();
+        assert!(engine.bridge.as_ref().unwrap().adult_block_enabled());
+        assert!(!engine.bridge.as_ref().unwrap().is_paused());
+
+        engine.execute(Action::SetPower { enabled: false }).unwrap();
+        assert!(engine.is_paused());
+        assert!(engine.bridge.as_ref().unwrap().is_paused());
+        assert!(!engine.bridge.as_ref().unwrap().adult_block_enabled());
+
+        engine.execute(Action::SetPower { enabled: true }).unwrap();
+        assert!(!engine.is_paused());
+        assert!(!engine.bridge.as_ref().unwrap().is_paused());
+        assert!(engine.bridge.as_ref().unwrap().adult_block_enabled());
+    }
+
+    #[test]
+    fn open_recovery_clears_stuck_phantom_sessions_and_preserves_healthy_running_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stuck-recovery.sqlite");
+        let now = clock::now();
+        {
+            let mut engine = Engine::open(&path).unwrap();
+
+            let mut stuck_preparing = running_session("StuckPreparing");
+            stuck_preparing.id = "stuck-prep".into();
+            stuck_preparing.status = Status::Preparing;
+            stuck_preparing.started_at = None;
+            stuck_preparing.preparing_since_ms = Some(now - 20_000);
+            stuck_preparing.preparing_error = Some("Timed out".into());
+
+            let mut phantom_running = running_session("PhantomRunning");
+            phantom_running.id = "phantom-run".into();
+            phantom_running.status = Status::Running;
+            phantom_running.started_at = None;
+            phantom_running.preparing_error = Some("Failed before timer started".into());
+            phantom_running.lock.restart_lock = true;
+
+            let mut healthy = running_session("HealthyRunning");
+            healthy.id = "healthy-run".into();
+            healthy.status = Status::Running;
+            healthy.started_at = Some(now - 60_000);
+            healthy.durability.last_checkpoint_at_ms = Some(now);
+            healthy.durability.intended_end_at_ms = Some(now + 600_000);
+
+            engine.data.sessions = vec![stuck_preparing, phantom_running, healthy];
+            engine.db.save(&engine.data).unwrap();
+        }
+
+        let recovered = Engine::open_recovery(&path, false, false, false).unwrap();
+        assert_eq!(recovered.data.sessions[0].status, Status::Interrupted);
+        assert_eq!(recovered.data.sessions[1].status, Status::Interrupted);
+        assert_eq!(recovered.data.sessions[2].status, Status::Running);
+    }
+
+    #[test]
+    fn has_healthy_active_excludes_stuck_phantom_and_errored_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("healthy-active.sqlite");
+        let mut engine = Engine::open(&path).unwrap();
+        assert!(!engine.has_healthy_active());
+
+        // Preparing (no timer started): has_active is true, has_healthy_active is false.
+        let mut prep = running_session("prep");
+        prep.status = Status::Preparing;
+        prep.started_at = None;
+        engine.data.sessions = vec![prep];
+        assert!(engine.has_active());
+        assert!(!engine.has_healthy_active());
+
+        // Phantom Running without started_at: not healthy.
+        let mut phantom = running_session("phantom");
+        phantom.started_at = None;
+        engine.data.sessions = vec![phantom];
+        assert!(engine.has_active());
+        assert!(!engine.has_healthy_active());
+
+        // Running with preparing_error: not healthy.
+        let mut errored = running_session("errored");
+        errored.preparing_error = Some("Extension timed out".into());
+        engine.data.sessions = vec![errored];
+        assert!(engine.has_active());
+        assert!(!engine.has_healthy_active());
+
+        // Running with 0 remaining_ms: not healthy.
+        let mut zero = running_session("zero");
+        zero.remaining_ms = 0;
+        engine.data.sessions = vec![zero];
+        assert!(!engine.has_healthy_active());
+
+        // Healthy Running session: healthy.
+        engine.data.sessions = vec![running_session("healthy")];
+        assert!(engine.has_healthy_active());
+
+        // Healthy Paused session (timer started, no error): healthy.
+        engine.data.sessions[0].status = Status::Paused;
+        assert!(engine.has_healthy_active());
+
+        // Global pause disables supervision even for a running session.
+        engine.data.sessions[0].status = Status::Running;
+        engine.data.preferences.paused = true;
+        assert!(!engine.has_healthy_active());
+        engine.data.preferences.paused = false;
+        assert!(engine.has_healthy_active());
+
+        // Engine failure disables supervision.
+        engine.failed = Some("Tick failure".into());
+        assert!(!engine.has_healthy_active());
     }
 }

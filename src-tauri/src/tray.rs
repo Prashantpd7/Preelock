@@ -41,12 +41,16 @@ use std::path::Path;
 /// The live session, if any — Running, Paused, or Preparing.
 /// Same predicate as the engine's `has_active` and the GUI tray.
 /// The wall-clock end of a live session. `deadline_ms` is authoritative;
-/// `started_at + duration` is the fallback for a session whose deadline
-/// was not persisted (the engine can be killed between starting the
-/// session and writing it), so a watchdog always knows when to act.
+/// `started_at + duration` is the fallback for a session (including
+/// attention sessions before their first focused tick) whose deadline was not
+/// persisted, and `Preparing` sessions use `preparing_since_ms + 15 s` so
+/// the watchdog can detect a stuck `Preparing` state if the engine dies.
 pub fn session_end_ms(session: &Session) -> Option<i64> {
-    if session.focus.attention.enabled {
-        return session.deadline_ms;
+    if session.status == Status::Preparing {
+        return session
+            .preparing_since_ms
+            .or(session.durability.last_checkpoint_at_ms)
+            .map(|since| since.saturating_add(15_000));
     }
     session.deadline_ms.or_else(|| {
         session.started_at.map(|start| {
@@ -180,6 +184,10 @@ mod tests {
             complete_notified: false,
             inactivity_notified: false,
             break_notified: false,
+            preparing_since_ms: None,
+            preparing_error: None,
+            preparing_had_connected_browser: false,
+            extension_bypassed: false,
         }
     }
 
@@ -216,11 +224,24 @@ mod tests {
             Some(1_000_000 + 25 * 60_000),
             "a session killed before persisting its deadline still has an end"
         );
+        // Attention sessions also get the started_at + duration fallback before
+        // their first focused tick persists a deadline_ms.
+        session.focus.attention.enabled = true;
+        assert_eq!(
+            session_end_ms(&session),
+            Some(1_000_000 + 25 * 60_000),
+            "an attention session before its first focused tick still has an end"
+        );
         session.deadline_ms = Some(5_000_000);
         assert_eq!(session_end_ms(&session), Some(5_000_000));
         session.started_at = None;
         session.deadline_ms = None;
         assert_eq!(session_end_ms(&session), None);
+
+        // Preparing sessions track their 15 s extension acknowledgement window.
+        let mut prep = test_session(Status::Preparing, 25 * 60_000);
+        prep.preparing_since_ms = Some(2_000_000);
+        assert_eq!(session_end_ms(&prep), Some(2_000_000 + 15_000));
     }
 
     #[test]

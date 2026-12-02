@@ -88,11 +88,21 @@ export const api = {
       : Promise.resolve(),
   snapshot: () =>
     desktop
-      ? withTimeout(invoke<Snapshot>('snapshot'), 10_000, 'Snapshot')
+      ? withTimeout(invoke<Snapshot>('snapshot'), 20_000, 'Snapshot')
       : Promise.resolve(emptySnapshot),
   execute: (action: Action) =>
     desktop
       ? withTimeout(invoke<Snapshot>('execute', { action }), 20_000, 'Save')
+      : Promise.reject(
+          new Error('Open the desktop app to save tasks and sessions.'),
+        ),
+  cancelErroredSession: (id: string) =>
+    desktop
+      ? withTimeout(
+          invoke<Snapshot>('cancel_errored_session', { id }),
+          15_000,
+          'Cancel session',
+        )
       : Promise.reject(
           new Error('Open the desktop app to save tasks and sessions.'),
         ),
@@ -154,8 +164,17 @@ export const api = {
         }),
   flushSystemBlocks: () =>
     desktop ? invoke<void>('flush_system_blocks') : Promise.resolve(),
+  cancelStuckSession: () =>
+    desktop ? invoke<void>('cancel_stuck_session') : Promise.resolve(),
   restartBackgroundEngine: () =>
     desktop ? invoke<void>('restart_background_engine') : Promise.resolve(),
+  turnPreelockOff: () =>
+    desktop
+      ? invoke<Snapshot>('turn_preelock_off')
+      : Promise.resolve({
+          ...emptySnapshot,
+          preferences: { ...emptySnapshot.preferences, paused: true },
+        }),
   checkForUpdate: () =>
     desktop
       ? invoke<UpdateCheckResult>('check_for_update')

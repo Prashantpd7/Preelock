@@ -60,6 +60,24 @@
     return;
   }
 
+  if (kind === 'website_custom') {
+    const host = params.get('h') || '';
+    const cleanHost = host.replace(/^www\./i, '');
+    document.title = 'Custom Website blocked \u00b7 Preelock';
+    if (titleEl) titleEl.textContent = 'Custom Website blocked';
+    if (el) {
+      el.textContent = cleanHost
+        ? `Blocked domain: ${cleanHost}`
+        : 'Category: Custom Website';
+      el.hidden = false;
+    }
+    if (messageEl)
+      messageEl.textContent =
+        'This website is blocked by your Custom Websites list in Preelock Website Controls.';
+    if (hintEl) hintEl.hidden = true;
+    return;
+  }
+
   if (!el) return;
   const title = params.get('t') || '';
   const host = params.get('h') || '';

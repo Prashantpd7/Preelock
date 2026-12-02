@@ -34,6 +34,14 @@ export interface Session {
    *  Absent for manual sessions, when grace is off, and after
    *  grace ends. The Dashboard shows a countdown from this. */
   grace_until_ms?: number | null;
+  /** Wall-clock timestamp (epoch ms) when the session entered `preparing`. */
+  preparing_since_ms?: number | null;
+  /** Surfaced reason when `preparing` times out or the extension reports an error. */
+  preparing_error?: string | null;
+  /** True when the session entered `preparing` with a connected extension. */
+  preparing_had_connected_browser?: boolean;
+  /** True when the user chose "Continue without extension" from `preparing`. */
+  extension_bypassed?: boolean;
   /** Schedule that auto-created this session, if any. */
   schedule_id?: string | null;
   /** How this session was created: instant focus session,
@@ -254,7 +262,11 @@ export type Action =
       lock_password?: string;
     }
   | {
-      type: 'start_session' | 'resume_session' | 'restart_session';
+      type:
+        | 'start_session'
+        | 'continue_without_extension'
+        | 'resume_session'
+        | 'restart_session';
       id: string;
     }
   | {

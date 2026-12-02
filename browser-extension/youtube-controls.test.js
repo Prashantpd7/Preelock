@@ -303,7 +303,11 @@ describe('youtube-controls individual CSS selectors and independence', () => {
     expect(endCards).toContain('.ytp-ce-element');
     expect(endCards).toContain('.ytp-ce-covering-overlay');
 
-    const shortsCfg = setControlValue(null, 'recommendations.hideShorts', true);
+    const shortsCfg = setControlValue(
+      { enabled: true },
+      'recommendations.hideShorts',
+      true,
+    );
     const shortsSelectors = controlsHiddenSelectors(shortsCfg);
     expect(shortsSelectors).toContain(
       'ytd-guide-entry-renderer:has(a[href^="/shorts"])',
@@ -400,7 +404,11 @@ describe('youtube-controls individual CSS selectors and independence', () => {
     expect(merch).toContain('ytd-ticket-shelf-renderer');
     expect(merch).toContain('ytd-offer-module-renderer');
 
-    const headerCfg = setControlValue(null, 'other.hideTopHeader', true);
+    const headerCfg = setControlValue(
+      { enabled: true },
+      'other.hideTopHeader',
+      true,
+    );
     const headerCss = controlsCss(headerCfg);
     expect(headerCss).toContain('#masthead-container');
     expect(headerCss).toContain('--ytd-masthead-height:0px!important');
@@ -430,6 +438,7 @@ describe('youtube-controls responsive layout resilience', () => {
     );
 
     const css = controlsCss({
+      enabled: true,
       recommendations: { hideRecommended: true },
     });
     expect(css).toContain(
@@ -442,6 +451,7 @@ describe('youtube-controls responsive layout resilience', () => {
 
   it('scopes the resilient containers to their own route only', () => {
     const css = controlsCss({
+      enabled: true,
       home: { hideHomeFeed: true },
       recommendations: { hideVideoSidebar: true, hideRecommended: true },
     });

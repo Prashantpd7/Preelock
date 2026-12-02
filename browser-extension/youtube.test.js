@@ -734,6 +734,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
     const env = loadIntegrated({
       href: 'https://www.youtube.com/',
       youtubeControls: {
+        enabled: true,
         home: { hideHomeFeed: true },
         player: { disableAnnotations: true },
         social: { hideComments: true },
@@ -2102,6 +2103,7 @@ describe('youtube.js Unhook controls, SPA navigation, and channel hardening', ()
 describe('youtube.js enforcement survives layout and lifecycle churn', () => {
   const styleId = 'preelock-yt-controls-style';
   const controls = {
+    enabled: true,
     home: { hideHomeFeed: true },
     recommendations: { hideVideoSidebar: true, hideRecommended: true },
   };

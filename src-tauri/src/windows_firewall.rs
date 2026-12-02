@@ -74,11 +74,35 @@ pub(crate) fn is_shared_google_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Checks whether a background generation counter still matches `expected_gen`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn generation_matches(
+    gen_counter: &std::sync::atomic::AtomicU64,
+    expected_gen: u64,
+) -> bool {
+    gen_counter.load(std::sync::atomic::Ordering::Acquire) == expected_gen
+}
+
 /// Applies outbound TCP/UDP firewall block rules for resolved IP addresses.
 #[allow(unused_variables)]
 pub fn apply_firewall_rules(domains: &[String]) -> Result<(), String> {
+    static STATIC_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    apply_firewall_rules_if_current(domains, &STATIC_GEN, 0)
+}
+
+/// Applies outbound TCP/UDP firewall block rules only while `gen_counter == expected_gen`,
+/// allowing slow DNS resolution to abort cleanly if superseded by a newer update or clear.
+#[allow(unused_variables)]
+pub fn apply_firewall_rules_if_current(
+    domains: &[String],
+    gen_counter: &std::sync::atomic::AtomicU64,
+    expected_gen: u64,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        if !generation_matches(gen_counter, expected_gen) {
+            return Ok(());
+        }
         // 1. Clear any prior Preelock firewall rules
         clear_firewall_rules()?;
 
@@ -97,6 +121,9 @@ pub fn apply_firewall_rules(domains: &[String]) -> Result<(), String> {
             .into_iter()
             .chain(crate::focus::search_engine_hosts())
         {
+            if !generation_matches(gen_counter, expected_gen) {
+                return Ok(());
+            }
             let bare = crate::dns_proxy::normalize_domain(&host);
             if requested.contains(&bare) {
                 continue;
@@ -112,6 +139,9 @@ pub fn apply_firewall_rules(domains: &[String]) -> Result<(), String> {
         // 3. Resolve domain IPs (Windows system resolver)
         let mut ips = Vec::new();
         for domain in domains {
+            if !generation_matches(gen_counter, expected_gen) {
+                return Ok(());
+            }
             let bare = domain.trim().trim_start_matches("www.");
             if let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&(format!("{bare}:80")[..]))
             {
@@ -127,7 +157,7 @@ pub fn apply_firewall_rules(domains: &[String]) -> Result<(), String> {
             }
         }
 
-        if ips.is_empty() {
+        if ips.is_empty() || !generation_matches(gen_counter, expected_gen) {
             return Ok(());
         }
 
@@ -198,7 +228,7 @@ pub fn clear_firewall_rules() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_shared_google_ip;
+    use super::{generation_matches, is_shared_google_ip};
     use std::net::IpAddr;
 
     #[test]
@@ -228,5 +258,14 @@ mod tests {
                 "{dedicated} should not be skipped"
             );
         }
+    }
+
+    #[test]
+    fn firewall_generation_abort_detects_superseded_work() {
+        let gen = std::sync::atomic::AtomicU64::new(4);
+        assert!(generation_matches(&gen, 4));
+        gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        assert!(!generation_matches(&gen, 4));
+        assert!(generation_matches(&gen, 5));
     }
 }

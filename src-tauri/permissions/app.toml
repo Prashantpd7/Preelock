@@ -6,7 +6,7 @@ commands.allow = ["snapshot", "block_attempts"]
 [[permission]]
 identifier = "change-state"
 description = "Mutate validated local tasks, preferences and Focus Sessions."
-commands.allow = ["execute"]
+commands.allow = ["execute", "cancel_errored_session", "cancel_stuck_session", "turn_preelock_off"]
 
 [[permission]]
 identifier = "read-capabilities"

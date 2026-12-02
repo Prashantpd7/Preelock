@@ -107,8 +107,10 @@ const selectSafari = () => fireEvent.click(screen.getByLabelText('Safari'));
 describe('Safari is supported for session website blocking', () => {
   it('does not show any restriction notice and keeps Safari selected when website blocking is enabled', async () => {
     await openAppsStep();
-    enableWebsiteBlocking();
+    // Website blocking needs a browser in the session, so Safari is
+    // picked first; the point of the test is that Safari then works.
     selectSafari();
+    enableWebsiteBlocking();
     expect(
       screen.queryByText("Safari isn't supported yet"),
     ).not.toBeInTheDocument();
@@ -122,8 +124,8 @@ describe('Safari is supported for session website blocking', () => {
 
   it('applies to scheduled and one-shot sessions too without restriction notice', async () => {
     await openAppsStep(/New schedule/);
-    enableWebsiteBlocking();
     selectSafari();
+    enableWebsiteBlocking();
     expect(
       screen.queryByText("Safari isn't supported yet"),
     ).not.toBeInTheDocument();
@@ -144,8 +146,8 @@ describe('Safari is supported for session website blocking', () => {
   it('keeps other application selections when Safari is selected', async () => {
     await openAppsStep();
     fireEvent.click(screen.getByLabelText('Visual Studio Code'));
-    enableWebsiteBlocking();
     selectSafari();
+    enableWebsiteBlocking();
     expect(
       screen.queryByText("Safari isn't supported yet"),
     ).not.toBeInTheDocument();

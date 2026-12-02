@@ -1132,6 +1132,10 @@ mod tests {
             complete_notified: false,
             inactivity_notified: false,
             break_notified: false,
+            preparing_since_ms: None,
+            preparing_error: None,
+            preparing_had_connected_browser: false,
+            extension_bypassed: false,
         };
         snapshot.sessions.push(session.clone());
         let text = format_status(&snapshot, 1000);
@@ -1202,6 +1206,10 @@ mod tests {
             complete_notified: false,
             inactivity_notified: false,
             break_notified: false,
+            preparing_since_ms: None,
+            preparing_error: None,
+            preparing_had_connected_browser: false,
+            extension_bypassed: false,
         };
         snapshot.sessions.push(session.clone());
         database.save(&snapshot).unwrap();

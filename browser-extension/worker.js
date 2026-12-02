@@ -17,6 +17,7 @@ import {
 import {
   WEBSITE_CONTROLS_KEY,
   compileWebsiteControlRules,
+  hasActiveWebsiteControls,
   isWebsiteControlRuleId,
   normalizeWebsiteControls,
   websiteControlBlockCategory,
@@ -157,8 +158,91 @@ async function removeRules() {
   await chrome.storage.session.set({
     policy: null,
     applied_id: '',
+    skipped_policy_id: '',
+    skipped_rule_ids: [],
     channel_blocked_tabs: {},
   });
+}
+// Pre-validate regexFilter rules with Chrome's DNR regex engine before
+// attempting a batch install; logs and excludes any unsupported pattern.
+async function filterSupportedRegexRules(desired) {
+  const isSupportedFn = chrome.declarativeNetRequest?.isRegexSupported;
+  if (typeof isSupportedFn !== 'function') {
+    return { applicable: desired, skippedIds: [] };
+  }
+  const applicable = [];
+  const skippedIds = [];
+  for (const rule of desired) {
+    const regex = rule.condition?.regexFilter;
+    if (!regex) {
+      applicable.push(rule);
+      continue;
+    }
+    try {
+      const result = await isSupportedFn({ regex });
+      if (result && result.isSupported === false) {
+        console.warn(
+          `[preelock] Session rule id ${rule.id} failed regex pre-validation (${result.reason || 'unsupported'}) and was skipped.`,
+        );
+        skippedIds.push(rule.id);
+        continue;
+      }
+      applicable.push(rule);
+    } catch (error) {
+      console.warn(
+        `[preelock] Session rule id ${rule.id} failed regex pre-validation (${String(error)}) and was skipped.`,
+      );
+      skippedIds.push(rule.id);
+    }
+  }
+  return { applicable, skippedIds };
+}
+// Install session rules atomically when possible; if a single bad rule
+// causes Chrome to reject the batch, isolate and skip only the failing
+// rule(s) so valid rules still install and the acknowledgement still sends.
+async function applySessionRulesWithFallback(existingRuleIds, desiredRules) {
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({
+      removeRuleIds: existingRuleIds,
+      addRules: desiredRules,
+    });
+    return { installed: desiredRules, failedIds: [] };
+  } catch (batchError) {
+    console.warn(
+      `[preelock] Batch session rule update failed (${String(batchError)}); isolating invalid rules.`,
+    );
+    if (existingRuleIds.length > 0) {
+      await chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: existingRuleIds,
+      });
+    }
+    const installed = [];
+    const failedIds = [];
+    const installChunk = async (chunk) => {
+      if (chunk.length === 0) return;
+      try {
+        await chrome.declarativeNetRequest.updateSessionRules({
+          removeRuleIds: [],
+          addRules: chunk,
+        });
+        installed.push(...chunk);
+      } catch (chunkError) {
+        if (chunk.length === 1) {
+          const bad = chunk[0];
+          console.warn(
+            `[preelock] Session rule id ${bad.id} failed to apply and was skipped: ${String(chunkError)}`,
+          );
+          failedIds.push(bad.id);
+          return;
+        }
+        const mid = Math.ceil(chunk.length / 2);
+        await installChunk(chunk.slice(0, mid));
+        await installChunk(chunk.slice(mid));
+      }
+    };
+    await installChunk(desiredRules);
+    return { installed, failedIds };
+  }
 }
 // Tabs the worker sent to the block page for a channel rule (a
 // content-script block, or a DNR-blocked channel/surface page the
@@ -341,11 +425,7 @@ async function blockTab(tab, policy, websiteControls = null) {
 async function blockOpenTabs(policy, websiteControls = null) {
   const controls = websiteControls ?? (await readWebsiteControls());
   const activePolicy = policy && leaseValid(policy) ? policy : null;
-  if (
-    !activePolicy &&
-    !controls.blockAdultWebsites &&
-    !controls.blockDistractingWebsites
-  ) {
+  if (!activePolicy && !hasActiveWebsiteControls(controls)) {
     return;
   }
   const tabs = await chrome.tabs.query({});
@@ -388,11 +468,7 @@ chrome.tabs.onUpdated.addListener((id, change, tab) => {
       readWebsiteControls(),
     ]);
     const activePolicy = leaseValid(policy) ? policy : null;
-    if (
-      activePolicy ||
-      controls.blockAdultWebsites ||
-      controls.blockDistractingWebsites
-    )
+    if (activePolicy || hasActiveWebsiteControls(controls))
       await blockTab(
         { ...tab, id, pendingUrl: change.url || tab.pendingUrl },
         activePolicy,
@@ -431,11 +507,7 @@ if (chrome.tabs?.onActivated) {
         readWebsiteControls(),
       ]);
       const activePolicy = leaseValid(policy) ? policy : null;
-      if (
-        activePolicy ||
-        controls.blockAdultWebsites ||
-        controls.blockDistractingWebsites
-      ) {
+      if (activePolicy || hasActiveWebsiteControls(controls)) {
         await blockTab(tab, activePolicy, controls);
       }
     });
@@ -542,6 +614,13 @@ async function activity(policy) {
     return { browser_focused: false };
   }
 }
+let syncRetryTimer = null;
+function clearSyncRetryTimer() {
+  if (syncRetryTimer !== null) {
+    clearTimeout(syncRetryTimer);
+    syncRetryTimer = null;
+  }
+}
 async function sync() {
   const websiteControls = await readWebsiteControls();
   await syncWebsiteControlRules(websiteControls);
@@ -569,7 +648,15 @@ async function sync() {
     policy,
     applied_id = '',
     blocks = 0,
-  } = await chrome.storage.session.get(['policy', 'applied_id', 'blocks']);
+    error: storedError = '',
+  } = await chrome.storage.session.get([
+    'policy',
+    'applied_id',
+    'blocks',
+    'error',
+  ]);
+  const heartbeatError =
+    typeof storedError === 'string' ? storedError.slice(0, 240) : '';
   if (!leaseValid(policy)) {
     await removeRules();
     applied_id = '';
@@ -586,7 +673,7 @@ async function sync() {
         browser,
         applied_id,
         blocks,
-        error: '',
+        error: heartbeatError,
         v: EXTENSION_VERSION,
         ...(await activity(policy)),
       }),
@@ -595,7 +682,13 @@ async function sync() {
     if (!response.ok)
       throw new Error(`Bridge rejected pairing (${response.status})`);
     const payload = await response.json();
-    if (typeof payload.adult_block_enabled === 'boolean') {
+    // Website Controls in the extension popup operate independently of desktop
+    // Preelock: when desktop reports paused: true, do not overwrite popup
+    // Block Adult Websites or touch dynamic Website Control rules.
+    if (
+      typeof payload.adult_block_enabled === 'boolean' &&
+      payload.paused !== true
+    ) {
       const currentControls = await readWebsiteControls();
       if (currentControls.blockAdultWebsites !== payload.adult_block_enabled) {
         const nextControls = {
@@ -628,14 +721,22 @@ async function sync() {
         };
       }
     }
-    if (!leaseValid(next)) {
+    if (payload.paused === true || !leaseValid(next)) {
       await removeRules();
     } else {
       const rules = await chrome.declarativeNetRequest.getSessionRules();
       const desired = compileRules(next);
+      const { skipped_policy_id = '', skipped_rule_ids = [] } =
+        await chrome.storage.session.get([
+          'skipped_policy_id',
+          'skipped_rule_ids',
+        ]);
+      const knownSkipped =
+        skipped_policy_id === next.id ? new Set(skipped_rule_ids) : new Set();
+      const expectedRules = desired.filter((r) => !knownSkipped.has(r.id));
       const matches =
-        rules.length === desired.length &&
-        desired.every((expected) => {
+        rules.length === expectedRules.length &&
+        expectedRules.every((expected) => {
           const actual = rules.find((rule) => rule.id === expected.id);
           return (
             actual &&
@@ -652,17 +753,23 @@ async function sync() {
             !actual.condition.excludedTabIds
           );
         });
+      let nextSkippedIds = [...knownSkipped];
       if (next.id !== applied_id || !matches) {
-        await chrome.declarativeNetRequest.updateSessionRules({
-          removeRuleIds: rules.map((r) => r.id),
-          addRules: desired,
-        });
+        const { applicable, skippedIds: preSkipped } =
+          await filterSupportedRegexRules(desired);
+        const { failedIds } = await applySessionRulesWithFallback(
+          rules.map((r) => r.id),
+          applicable,
+        );
+        nextSkippedIds = [...new Set([...preSkipped, ...failedIds])];
         blocks = 0;
       }
       await chrome.storage.session.set({
         policy: next,
         applied_id: next.id,
         blocks,
+        skipped_policy_id: next.id,
+        skipped_rule_ids: nextSkippedIds,
       });
       await blockOpenTabs(next);
       // Already-open watch tabs keep their video (their URLs carry
@@ -675,6 +782,7 @@ async function sync() {
     const installed = await chrome.storage.session.get([
       'applied_id',
       'blocks',
+      'error',
     ]);
     const acknowledgement = await fetch('http://127.0.0.1:47832/sync', {
       method: 'POST',
@@ -688,7 +796,10 @@ async function sync() {
         browser,
         applied_id: installed.applied_id || '',
         blocks: installed.blocks || 0,
-        error: '',
+        error:
+          typeof installed.error === 'string'
+            ? installed.error.slice(0, 240)
+            : '',
         ...(await activity(next)),
         ...testResult,
       }),
@@ -696,6 +807,7 @@ async function sync() {
     });
     if (!acknowledgement.ok)
       throw new Error(`Bridge rejected pairing (${acknowledgement.status})`);
+    clearSyncRetryTimer();
   } catch (error) {
     // M4: a failed sync no longer drops the rules while the stored
     // policy's lease is still valid. During a bridge handover (GUI
@@ -722,6 +834,12 @@ async function sync() {
             : detail.slice(0, 200);
     await chrome.storage.session.set({ error: message });
     // Fast automatic retry if connection dropped so active sessions reconnect promptly
+    // (Chrome MV3 clamps alarms under 30s in packed builds, so also set a 3s in-worker timer.)
+    clearSyncRetryTimer();
+    syncRetryTimer = setTimeout(() => {
+      syncRetryTimer = null;
+      void requestSync();
+    }, 3000);
     try {
       void chrome.alarms.create('sync_retry', { delayInMinutes: 0.05 });
     } catch {}
@@ -730,35 +848,15 @@ async function sync() {
 chrome.alarms.onAlarm.addListener(() => {
   void requestSync();
 });
-// Reload open YouTube tabs so the youtube.js content script is injected.
-// Content scripts do not inject into tabs that were already open when the
-// extension was installed/reloaded; without a full page load, watch-page
-// channel blocking never runs on those tabs (SPA navigation doesn't help).
-async function reloadYouTubeTabs() {
-  try {
-    const tabs = await chrome.tabs.query({
-      url: ['*://youtube.com/*', '*://*.youtube.com/*'],
-    });
-    await Promise.all(
-      tabs.map((tab) =>
-        tab.id != null
-          ? chrome.tabs.reload(tab.id).catch(() => {})
-          : Promise.resolve(),
-      ),
-    );
-  } catch {}
-}
 chrome.runtime.onInstalled.addListener(() => {
   void chrome.alarms.create('sync', { periodInMinutes: 0.5 });
-  void enqueue(() => reconcileWebsiteControls({ enforceTabs: true }));
+  void enqueue(() => reconcileWebsiteControls({ enforceTabs: false }));
   void requestSync();
-  void reloadYouTubeTabs();
 });
 chrome.runtime.onStartup.addListener(() => {
   void chrome.alarms.create('sync', { periodInMinutes: 0.5 });
-  void enqueue(() => reconcileWebsiteControls({ enforceTabs: true }));
+  void enqueue(() => reconcileWebsiteControls({ enforceTabs: false }));
   void requestSync();
-  void reloadYouTubeTabs();
 });
 if (chrome.storage?.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {

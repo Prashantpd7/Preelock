@@ -115,41 +115,105 @@ pub fn is_admin_setup_required() -> bool {
 
 /// Ensures `/etc/hosts` permissions allow the local admin group to manage blocks.
 pub fn ensure_hosts_writable() -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        if !is_admin_setup_required() {
-            return Ok(());
-        }
+    ensure_hosts_writable_impl(true)
+}
 
-        // Try fast helper elevation via preelock-dns-proxy --setup-hosts
-        if let Some(bin) = crate::dns_proxy::find_binary() {
-            let status = std::process::Command::new("sudo")
-                .args(["-n", bin.to_str().unwrap_or(""), "--setup-hosts"])
-                .status();
-            if let Ok(s) = status {
-                if s.success() && !is_admin_setup_required() {
-                    return Ok(());
-                }
+#[cfg(target_os = "macos")]
+fn is_background_process() -> bool {
+    std::env::args().any(|arg| arg == "--background" || arg == "--attention")
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_hosts_writable_impl(allow_osascript_prompt: bool) -> Result<(), String> {
+    if !is_admin_setup_required() {
+        return Ok(());
+    }
+
+    // Try fast helper elevation via preelock-dns-proxy --setup-hosts
+    if let Some(bin) = crate::dns_proxy::find_binary() {
+        let status = std::process::Command::new("sudo")
+            .args(["-n", bin.to_str().unwrap_or(""), "--setup-hosts"])
+            .status();
+        if let Ok(s) = status {
+            if s.success() && !is_admin_setup_required() {
+                return Ok(());
             }
         }
+    }
 
-        // Otherwise prompt via standard macOS administrator dialog
-        let script = "do shell script \"chown root:admin /etc/hosts && chmod 664 /etc/hosts\" with administrator privileges";
-        let out = std::process::Command::new("/usr/bin/osascript")
-            .args(["-e", script])
-            .output()
-            .map_err(|e| format!("Failed to run elevation script: {e}"))?;
+    if !allow_osascript_prompt || is_background_process() {
+        return Err(
+            "Administrator permission required to modify /etc/hosts from background mode".into(),
+        );
+    }
 
-        if !out.status.success() {
-            return Err("Administrator approval was cancelled or declined".into());
+    // Otherwise prompt via standard macOS administrator dialog
+    let script = "do shell script \"chown root:admin /etc/hosts && chmod 664 /etc/hosts\" with administrator privileges";
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .map_err(|e| format!("Failed to run elevation script: {e}"))?;
+
+    if !out.status.success() {
+        return Err("Administrator approval was cancelled or declined".into());
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ensure_hosts_writable_impl(_allow_osascript_prompt: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn write_hosts_file_with_recovery(
+    hosts_path: &Path,
+    content: &str,
+    allow_elevation: bool,
+) -> Result<(), String> {
+    match std::fs::write(hosts_path, content) {
+        Ok(()) => Ok(()),
+        Err(err) if allow_elevation && err.kind() == std::io::ErrorKind::PermissionDenied => {
+            ensure_hosts_writable_impl(true)?;
+            std::fs::write(hosts_path, content)
+                .map_err(|e| format!("Failed to write to {}: {e}", hosts_path.display()))
         }
+        Err(err) => Err(format!(
+            "Failed to write to {}: {err}",
+            hosts_path.display()
+        )),
+    }
+}
 
-        Ok(())
+#[cfg(target_os = "macos")]
+fn clear_blocks_at(
+    hosts_path: &Path,
+    allow_elevation: bool,
+    flush_dns: bool,
+) -> Result<(), String> {
+    if !hosts_path.exists() {
+        return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(())
+
+    let content = std::fs::read_to_string(hosts_path)
+        .map_err(|e| format!("Failed to read {}: {e}", hosts_path.display()))?;
+
+    if content.contains(BLOCK_START_MARKER) {
+        let cleaned = strip_hosts_rules_from_content(&content);
+        write_hosts_file_with_recovery(hosts_path, &cleaned, allow_elevation)?;
+        if flush_dns {
+            let _ = std::process::Command::new("/usr/bin/dscacheutil")
+                .arg("-flushcache")
+                .status();
+        }
+        log::info!(
+            "[MACOS_HOSTS] Successfully removed Preelock blocks from {}",
+            hosts_path.display()
+        );
     }
+
+    Ok(())
 }
 
 /// Applies domain blocks to `/etc/hosts` and flushes the macOS resolution cache.
@@ -173,8 +237,7 @@ pub fn apply_blocks(domains: &[String]) -> Result<(), String> {
         }
 
         let updated_content = apply_hosts_rules_to_content(&current_content, domains);
-        std::fs::write(hosts_path, updated_content)
-            .map_err(|e| format!("Failed to write to {DEFAULT_HOSTS_PATH}: {e}"))?;
+        write_hosts_file_with_recovery(hosts_path, &updated_content, true)?;
 
         // Flush macOS DirectoryService & mDNS resolution cache immediately
         let _ = std::process::Command::new("/usr/bin/dscacheutil")
@@ -198,22 +261,7 @@ pub fn apply_blocks(domains: &[String]) -> Result<(), String> {
 pub fn clear_blocks() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let hosts_path = Path::new(DEFAULT_HOSTS_PATH);
-        if !hosts_path.exists() {
-            return Ok(());
-        }
-
-        if let Ok(content) = std::fs::read_to_string(hosts_path) {
-            if content.contains(BLOCK_START_MARKER) {
-                let cleaned = strip_hosts_rules_from_content(&content);
-                let _ = std::fs::write(hosts_path, cleaned);
-                let _ = std::process::Command::new("/usr/bin/dscacheutil")
-                    .arg("-flushcache")
-                    .status();
-                log::info!("[MACOS_HOSTS] Successfully removed Preelock blocks from /etc/hosts");
-            }
-        }
-        Ok(())
+        clear_blocks_at(Path::new(DEFAULT_HOSTS_PATH), true, true)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -263,5 +311,34 @@ mod tests {
         let cleared = apply_hosts_rules_to_content(&applied, &[]);
         assert!(!cleared.contains(BLOCK_START_MARKER));
         assert_eq!(cleared, original);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_clear_blocks_at_propagates_write_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hosts_path = dir.path().join("hosts");
+        let initial =
+            apply_hosts_rules_to_content("127.0.0.1 localhost\n", &["reddit.com".to_string()]);
+        std::fs::write(&hosts_path, &initial).expect("write initial");
+
+        // Make read-only so clear fails with PermissionDenied when allow_elevation=false.
+        std::fs::set_permissions(&hosts_path, std::fs::Permissions::from_mode(0o444))
+            .expect("chmod 444");
+        let res = clear_blocks_at(&hosts_path, false, false);
+        assert!(
+            res.is_err(),
+            "clear_blocks_at must propagate write errors rather than returning Ok(())"
+        );
+
+        // Restore write bit and verify clear succeeds.
+        std::fs::set_permissions(&hosts_path, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        clear_blocks_at(&hosts_path, false, false).expect("clear should succeed when writable");
+        let after = std::fs::read_to_string(&hosts_path).expect("read after clear");
+        assert!(!after.contains(BLOCK_START_MARKER));
+        assert_eq!(after, "127.0.0.1 localhost\n");
     }
 }

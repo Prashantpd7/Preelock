@@ -53,6 +53,9 @@ import {
 } from '../types';
 const CAMERA_GUIDE =
   'Choose Allow in the macOS prompt, then click Check camera.';
+// Website blocking and YouTube blocking are enforced inside the browser,
+// so both need a browser ticked in the session's app list first.
+const NO_BROWSER_WARN = 'Select a browser above to use these options.';
 const MAX_FOCUS_MINUTES = 240;
 export function Sessions() {
   const { data, execute, busy } = useAppStore();
@@ -279,6 +282,14 @@ export function Sessions() {
     return () => clearTimeout(timer);
   }, [problem]);
   const [safariYtWarn, setSafariYtWarn] = useState('');
+  // Shown when Website/YouTube blocking is clicked with no browser picked
+  // in the app list above (both options need a browser to work).
+  const [noBrowserWarn, setNoBrowserWarn] = useState('');
+  useEffect(() => {
+    if (!noBrowserWarn) return;
+    const timer = setTimeout(() => setNoBrowserWarn(''), 5500);
+    return () => clearTimeout(timer);
+  }, [noBrowserWarn]);
   useEffect(() => {
     if (!safariYtWarn) return;
     const timer = setTimeout(() => setSafariYtWarn(''), 5500);
@@ -359,11 +370,6 @@ export function Sessions() {
   const updateAttention = (patch: Partial<AttentionPolicy>) =>
     setFocus((c) => ({ ...c, attention: { ...c.attention!, ...patch } }));
   const strict = focus.mode === 'strict';
-  // Website blocking is unchecked by default; checking it reveals the two
-  // mutually-exclusive sub-options ('blocklist' / 'allowlist').
-  const blockMode: 'none' | 'blocklist' | 'allowlist' = websiteEnabled
-    ? (websiteSubMode ?? 'none')
-    : 'none';
   const chooseWebsiteSubMode = (mode: 'blocklist' | 'allowlist') =>
     setWebsiteSubMode(websiteSubMode === mode ? null : mode);
   const { setup, error, loading, refresh } = useFocusSetup(
@@ -421,15 +427,8 @@ export function Sessions() {
     isSafariId(targetBrowserId) ||
     (workApps.some(isSafariId) &&
       !workApps.some((id) => isSupportedBrowser(id) && !isSafariId(id)));
-  const effectiveYtEnabled = isSafariSelected ? false : ytEnabled;
-  const isTargetConnected = targetBrowserId
-    ? isBrowserConnected(targetBrowserId, setup)
-    : false;
-  const ytReady = effectiveYtEnabled && isTargetConnected;
-  const activeYtBlockChannels = ytReady && ytBlockChannels;
-  const activeYtEntertainment = ytReady && ytBlockEntertainment;
-  const activeYtWatchLater = ytReady && ytWatchLater;
-  const needsBrowser = websiteEnabled || ytReady || !focus.general_internet;
+  // A browser counts as chosen only when the user ticked one in the app
+  // list above (the browsers are listed there alongside the work apps).
   const selectedWorkBrowser = browsers.some((b) =>
     workApps.some(
       (id) =>
@@ -437,6 +436,47 @@ export function Sessions() {
         getCanonicalBrowserKey(b.id) === getCanonicalBrowserKey(id),
     ),
   );
+  // An applied saved setup keeps its browser in `browser_app` before the
+  // app list has been touched, so it counts too: restoring a saved setup
+  // must not silently drop the blocking rules it was saved with.
+  const savedBrowserChosen =
+    !!focus.browser_app &&
+    browsers.some(
+      (b) =>
+        sameBrowser(b.id, focus.browser_app) ||
+        getCanonicalBrowserKey(b.id) ===
+          getCanonicalBrowserKey(focus.browser_app),
+    );
+  const browserChosen =
+    selectedWorkBrowser ||
+    // A ticked app that is a known browser counts even when the reported
+    // browser list has not caught up (Safari is a browser everywhere, but
+    // is only ever a plain app in the extension-based lists).
+    workApps.some((id) => isSupportedBrowser(id)) ||
+    savedBrowserChosen;
+  // Website blocking and YouTube blocking both need a browser to work,
+  // and YouTube blocking is still unavailable on Safari.
+  const ytOptionDisabled = !browserChosen || isSafariSelected;
+  // While no browser is picked, both options read as off: the rules they
+  // would submit are dropped and their sub-options stay hidden, but the
+  // user's tick and the typed lists are kept, so picking a browser again
+  // brings them back exactly as they were.
+  const effectiveWebsiteEnabled = browserChosen ? websiteEnabled : false;
+  // Website blocking is unchecked by default; checking it reveals the two
+  // mutually-exclusive sub-options ('blocklist' / 'allowlist').
+  const blockMode: 'none' | 'blocklist' | 'allowlist' = effectiveWebsiteEnabled
+    ? (websiteSubMode ?? 'none')
+    : 'none';
+  const effectiveYtEnabled = ytOptionDisabled ? false : ytEnabled;
+  const isTargetConnected = targetBrowserId
+    ? isBrowserConnected(targetBrowserId, setup)
+    : false;
+  const ytReady = effectiveYtEnabled && isTargetConnected;
+  const activeYtBlockChannels = ytReady && ytBlockChannels;
+  const activeYtEntertainment = ytReady && ytBlockEntertainment;
+  const activeYtWatchLater = ytReady && ytWatchLater;
+  const needsBrowser =
+    effectiveWebsiteEnabled || ytReady || !focus.general_internet;
   const browserId =
     focus.browser_app ||
     (needsBrowser ? targetBrowserId || preferredBrowserId : '');
@@ -576,6 +616,10 @@ export function Sessions() {
     hasWorkSelection
   )
     visibleProblem = '';
+  // Step 3 is only reachable once the app list has a selection: Continue
+  // stays disabled on the apps step until then, and the setupProblem
+  // guard above still backstops keyboard submits with its own notice.
+  const needsWorkApp = step === 1 && !hasWorkSelection;
   return (
     <>
       <PageHeading
@@ -638,7 +682,7 @@ export function Sessions() {
                 setMaxStep(1);
                 return;
               }
-              if (websiteEnabled && !websiteSubMode) {
+              if (effectiveWebsiteEnabled && !websiteSubMode) {
                 setProblem(
                   'Choose a website blocking option below, or uncheck Website blocking.',
                 );
@@ -1008,17 +1052,40 @@ export function Sessions() {
                       {browserWarn}
                     </p>
                   )}
+                  {noBrowserWarn && (
+                    <p role="alert" className="camera-warn">
+                      {noBrowserWarn}
+                    </p>
+                  )}
 
                   <div className="blocking-section">
-                    <label className="blocking-option">
+                    <label
+                      className={`blocking-option${
+                        browserChosen ? '' : ' disabled-option'
+                      }`}
+                      style={
+                        browserChosen
+                          ? undefined
+                          : { opacity: 0.5, cursor: 'not-allowed' }
+                      }
+                      onClick={(e) => {
+                        if (browserChosen) return;
+                        e.preventDefault();
+                        setNoBrowserWarn(NO_BROWSER_WARN);
+                      }}
+                    >
                       <input
                         type="checkbox"
-                        checked={websiteEnabled}
+                        checked={effectiveWebsiteEnabled}
+                        disabled={!browserChosen}
+                        style={
+                          browserChosen ? undefined : { pointerEvents: 'none' }
+                        }
                         onChange={(e) => setWebsiteEnabled(e.target.checked)}
                       />
                       <strong>Website blocking</strong>
                     </label>
-                    {websiteEnabled && (
+                    {effectiveWebsiteEnabled && (
                       <div className="blocking-suboptions">
                         <label className="blocking-option">
                           <input
@@ -1114,14 +1181,19 @@ export function Sessions() {
                   <div className="blocking-section">
                     <div className="yt-blocking-header">
                       <label
-                        className={`blocking-option${isSafariSelected ? ' disabled-option' : ''}`}
+                        className={`blocking-option${
+                          ytOptionDisabled ? ' disabled-option' : ''
+                        }`}
                         style={
-                          isSafariSelected
+                          ytOptionDisabled
                             ? { opacity: 0.5, cursor: 'not-allowed' }
                             : undefined
                         }
                         onClick={(e) => {
-                          if (isSafariSelected) {
+                          if (!browserChosen) {
+                            e.preventDefault();
+                            setNoBrowserWarn(NO_BROWSER_WARN);
+                          } else if (isSafariSelected) {
                             e.preventDefault();
                             setSafariYtWarn(
                               'YouTube blocking is not available on Safari yet.',
@@ -1132,14 +1204,14 @@ export function Sessions() {
                         <input
                           type="checkbox"
                           checked={effectiveYtEnabled}
-                          disabled={isSafariSelected}
-                          style={{
-                            pointerEvents: isSafariSelected
-                              ? 'none'
-                              : undefined,
-                          }}
+                          disabled={ytOptionDisabled}
+                          style={
+                            ytOptionDisabled
+                              ? { pointerEvents: 'none' }
+                              : undefined
+                          }
                           onChange={(e) => {
-                            if (isSafariSelected) {
+                            if (ytOptionDisabled) {
                               return;
                             }
                             setYtEnabled(e.target.checked);
@@ -1384,11 +1456,16 @@ export function Sessions() {
                 {visibleProblem || error}
               </p>
             )}
+            {needsWorkApp && (
+              <p className="small muted" role="status">
+                Select at least one app above to continue.
+              </p>
+            )}
             <div
               className="row controls"
               style={{ justifyContent: 'flex-end' }}
             >
-              <button disabled={busy || !desktop}>
+              <button disabled={busy || !desktop || needsWorkApp}>
                 {step === 2 && wizardMode === 'start'
                   ? 'Create session'
                   : 'Continue'}

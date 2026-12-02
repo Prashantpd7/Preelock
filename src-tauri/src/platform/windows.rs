@@ -1235,43 +1235,56 @@ pub fn activate_existing_instance() -> bool {
         let title: Vec<u16> = "Preelock\0".encode_utf16().collect();
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if !hwnd.is_null() {
-            ShowWindow(hwnd, SW_RESTORE);
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-            return true;
+            let mut hwnd_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut hwnd_pid);
+            let belongs_to_preelock = hwnd_pid != 0
+                && image_of_pid(hwnd_pid)
+                    .is_some_and(|p| file_name(&p).eq_ignore_ascii_case("preelock.exe"));
+            if belongs_to_preelock {
+                ShowWindow(hwnd, SW_RESTORE);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                return true;
+            }
         }
 
-        // Fallback: search for top-level window by GUI lock PID
+        // Fallback: search for top-level window by GUI lock PID (only if that
+        // PID still belongs to preelock.exe, never a reused PID after End task).
         if let Ok(dir) = crate::background::data_dir() {
             let content = std::fs::read_to_string(dir.join("gui.pid"))
                 .or_else(|_| std::fs::read_to_string(dir.join("gui.lock")));
             if let Ok(content) = content {
                 if let Ok(target_pid) = content.trim().parse::<u32>() {
-                    struct EnumContext {
-                        target_pid: u32,
-                        found_hwnd: HWND,
-                    }
-                    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
-                        let ctx = &mut *(lparam as *mut EnumContext);
-                        let mut proc_id = 0u32;
-                        GetWindowThreadProcessId(hwnd, &mut proc_id);
-                        if proc_id == ctx.target_pid {
-                            ctx.found_hwnd = hwnd;
-                            0
-                        } else {
-                            1
+                    let is_preelock_pid = target_pid != 0
+                        && image_of_pid(target_pid)
+                            .is_some_and(|p| file_name(&p).eq_ignore_ascii_case("preelock.exe"));
+                    if is_preelock_pid {
+                        struct EnumContext {
+                            target_pid: u32,
+                            found_hwnd: HWND,
                         }
-                    }
-                    let mut ctx = EnumContext {
-                        target_pid,
-                        found_hwnd: std::ptr::null_mut(),
-                    };
-                    EnumWindows(Some(enum_proc), &mut ctx as *mut _ as LPARAM);
-                    if !ctx.found_hwnd.is_null() {
-                        ShowWindow(ctx.found_hwnd, SW_RESTORE);
-                        BringWindowToTop(ctx.found_hwnd);
-                        SetForegroundWindow(ctx.found_hwnd);
-                        activated = true;
+                        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+                            let ctx = &mut *(lparam as *mut EnumContext);
+                            let mut proc_id = 0u32;
+                            GetWindowThreadProcessId(hwnd, &mut proc_id);
+                            if proc_id == ctx.target_pid {
+                                ctx.found_hwnd = hwnd;
+                                0
+                            } else {
+                                1
+                            }
+                        }
+                        let mut ctx = EnumContext {
+                            target_pid,
+                            found_hwnd: std::ptr::null_mut(),
+                        };
+                        EnumWindows(Some(enum_proc), &mut ctx as *mut _ as LPARAM);
+                        if !ctx.found_hwnd.is_null() {
+                            ShowWindow(ctx.found_hwnd, SW_RESTORE);
+                            BringWindowToTop(ctx.found_hwnd);
+                            SetForegroundWindow(ctx.found_hwnd);
+                            activated = true;
+                        }
                     }
                 }
             }

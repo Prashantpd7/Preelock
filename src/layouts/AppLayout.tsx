@@ -53,7 +53,11 @@ export function AppLayout() {
   const error = useAppStore((s) => s.error);
   const isEngineDown = useAppStore((s) => s.isEngineDown);
   const restartEngine = useAppStore((s) => s.restartEngine);
+  const clearSessionBlocks = useAppStore((s) => s.clearSessionBlocks);
+  const cancelStuckSession = useAppStore((s) => s.cancelStuckSession);
   const [restartingEngine, setRestartingEngine] = useState(false);
+  const [clearingBlocks, setClearingBlocks] = useState(false);
+  const [cancellingSession, setCancellingSession] = useState(false);
   const loading = useAppStore((s) => s.loading);
   const isPaused = useAppStore((s) => Boolean(s.data?.preferences?.paused));
   const sessions = useAppStore((s) => s.data.sessions);
@@ -69,8 +73,31 @@ export function AppLayout() {
     }
   };
 
+  // Engine-free escapes for the trap: the engine-down banner is the only
+  // UI guaranteed to be visible while the engine is down, so both buttons
+  // live here. They must work with no engine at all (GUI-process
+  // operations, no IPC), and clear ONLY the session owner so timed app
+  // locks and adult blocking survive.
+  const handleClearSessionBlocks = async () => {
+    setClearingBlocks(true);
+    try {
+      await clearSessionBlocks();
+    } finally {
+      setClearingBlocks(false);
+    }
+  };
+
+  const handleCancelStuckSession = async () => {
+    setCancellingSession(true);
+    try {
+      await cancelStuckSession();
+    } finally {
+      setCancellingSession(false);
+    }
+  };
+
   const handleTogglePower = () => {
-    void useAppStore.getState().execute({ type: 'toggle_power' });
+    void useAppStore.getState().togglePower();
   };
 
   // Pages stay mounted in hidden divs, so the window scroll position
@@ -85,18 +112,32 @@ export function AppLayout() {
         className="sidebar"
         inert={updater.isAppBlocked ? true : undefined}
       >
-        <div className="sidebar-top" inert={isPaused ? true : undefined}>
-          <NavLink to="/" className="brand">
+        <div className="sidebar-top">
+          <NavLink
+            to="/"
+            className={`brand ${isPaused ? 'is-powered-off-dim' : ''}`}
+            inert={isPaused ? true : undefined}
+          >
             <img className="brand-icon" src={logo} alt="" />
             Preelock
           </NavLink>
           <nav aria-label="Main navigation">
-            {navigation.map(([to, label, Icon]) => (
-              <NavLink key={to} to={to} end={to === '/'}>
-                <Icon size={18} />
-                <span>{label}</span>
-              </NavLink>
-            ))}
+            {navigation.map(([to, label, Icon]) => {
+              const keepActive = to === '/settings';
+              const dimItem = isPaused && !keepActive;
+              return (
+                <NavLink
+                  key={to}
+                  to={to}
+                  end={to === '/'}
+                  className={dimItem ? 'is-powered-off-dim' : undefined}
+                  inert={dimItem ? true : undefined}
+                >
+                  <Icon size={18} />
+                  <span>{label}</span>
+                </NavLink>
+              );
+            })}
           </nav>
         </div>
         <div className="sidebar-footer">
@@ -124,7 +165,7 @@ export function AppLayout() {
       </aside>
       <div
         className="main-shell"
-        inert={isPaused || updater.isAppBlocked ? true : undefined}
+        inert={updater.isAppBlocked ? true : undefined}
       >
         <main>
           <AppNotice />
@@ -163,14 +204,40 @@ export function AppLayout() {
               }}
             >
               <span>Background engine unavailable — restart the app</span>
-              <button
-                type="button"
-                className="secondary"
-                disabled={restartingEngine}
-                onClick={handleRestartEngine}
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                }}
               >
-                {restartingEngine ? 'Restarting…' : 'Restart background engine'}
-              </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={restartingEngine}
+                  onClick={handleRestartEngine}
+                >
+                  {restartingEngine
+                    ? 'Restarting…'
+                    : 'Restart background engine'}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={cancellingSession || clearingBlocks}
+                  onClick={handleCancelStuckSession}
+                >
+                  {cancellingSession ? 'Cancelling…' : 'Cancel stuck session'}
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={cancellingSession || clearingBlocks}
+                  onClick={handleClearSessionBlocks}
+                >
+                  {clearingBlocks ? 'Clearing…' : 'Clear session blocks'}
+                </button>
+              </span>
             </div>
           )}
           {error && !isEngineDown && (
@@ -189,22 +256,27 @@ export function AppLayout() {
             <p role="status">Opening your workspace…</p>
           ) : (
             <>
-              <FirstRunPermissions />
-              <HelperReminderPrompt />
-              <div hidden={activePath !== '/'}>
-                <Dashboard />
-              </div>
-              <div hidden={activePath !== '/sessions'}>
-                <Sessions />
-              </div>
-              <div hidden={activePath !== '/tasks'}>
-                <Tasks />
-              </div>
-              <div hidden={activePath !== '/analytics'}>
-                <Analytics />
-              </div>
-              <div hidden={activePath !== '/screen-time'}>
-                <ScreenTime />
+              <div
+                className={isPaused ? 'main-pages-powered-off' : undefined}
+                inert={isPaused ? true : undefined}
+              >
+                <FirstRunPermissions />
+                <HelperReminderPrompt />
+                <div hidden={activePath !== '/'}>
+                  <Dashboard />
+                </div>
+                <div hidden={activePath !== '/sessions'}>
+                  <Sessions />
+                </div>
+                <div hidden={activePath !== '/tasks'}>
+                  <Tasks />
+                </div>
+                <div hidden={activePath !== '/analytics'}>
+                  <Analytics />
+                </div>
+                <div hidden={activePath !== '/screen-time'}>
+                  <ScreenTime />
+                </div>
               </div>
               {activePath === '/settings' && (
                 <SettingsPage locationSearch={search} navigationKey={key} />

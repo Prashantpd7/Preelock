@@ -281,6 +281,76 @@ describe('real browser policy rule generation', () => {
     );
     expect(overlay).toBeTruthy();
   });
+  it('splits search-surface DNR regexes per engine so no rule exceeds 150 chars across all 38 hosts', () => {
+    const rules = compileRules({
+      mode: 'allowlist',
+      domains: ['github.com'],
+    });
+    const regexRules = rules.filter((r) => r.condition.regexFilter);
+    // 38 search-surface allows + 1 catch-all block rule.
+    expect(regexRules.length).toBe(39);
+    for (const rule of regexRules) {
+      expect(rule.condition.regexFilter.length).toBeLessThanOrEqual(150);
+    }
+
+    const searchAllows = regexRules.filter(
+      (r) => r.action.type === 'allow' && r.priority === 2,
+    );
+    expect(searchAllows).toHaveLength(38);
+    const matches = (url) =>
+      searchAllows.some((r) => new RegExp(r.condition.regexFilter).test(url));
+
+    const all38Hosts = [
+      ['google.com', '/search?q=x', '/webhp?hl=en'],
+      ['google.co.in', '/search?q=x', '/webhp'],
+      ['google.co.uk', '/search?q=x', '/webhp'],
+      ['google.de', '/search?q=x', '/webhp'],
+      ['google.fr', '/search?q=x', '/webhp'],
+      ['google.ca', '/search?q=x', '/webhp'],
+      ['google.com.au', '/search?q=x', '/webhp'],
+      ['google.co.jp', '/search?q=x', '/webhp'],
+      ['google.co.kr', '/search?q=x', '/webhp'],
+      ['google.com.br', '/search?q=x', '/webhp'],
+      ['google.com.mx', '/search?q=x', '/webhp'],
+      ['google.com.tr', '/search?q=x', '/webhp'],
+      ['google.com.sg', '/search?q=x', '/webhp'],
+      ['google.com.my', '/search?q=x', '/webhp'],
+      ['google.com.pk', '/search?q=x', '/webhp'],
+      ['google.com.bd', '/search?q=x', '/webhp'],
+      ['google.co.za', '/search?q=x', '/webhp'],
+      ['google.co.nz', '/search?q=x', '/webhp'],
+      ['google.ie', '/search?q=x', '/webhp'],
+      ['google.es', '/search?q=x', '/webhp'],
+      ['google.it', '/search?q=x', '/webhp'],
+      ['google.nl', '/search?q=x', '/webhp'],
+      ['google.pl', '/search?q=x', '/webhp'],
+      ['google.se', '/search?q=x', '/webhp'],
+      ['google.no', '/search?q=x', '/webhp'],
+      ['google.fi', '/search?q=x', '/webhp'],
+      ['google.dk', '/search?q=x', '/webhp'],
+      ['google.in', '/search?q=x', '/webhp'],
+      ['bing.com', '/search?q=x'],
+      ['duckduckgo.com', '/html/?q=x', '/lite/?q=x', '/search?q=x'],
+      ['html.duckduckgo.com', '/html/?q=x', '/lite/?q=x', '/search?q=x'],
+      ['lite.duckduckgo.com', '/html/?q=x', '/lite/?q=x', '/search?q=x'],
+      ['search.brave.com', '/search?q=x', '/images', '/news', '/videos'],
+      ['ecosia.org', '/search?q=x'],
+      ['startpage.com', '/sp/search?q=x', '/sp/result?q=x'],
+      ['mojeek.com', '/search?q=x'],
+      ['qwant.com', '/search?q=x'],
+      ['perplexity.ai', '/search/topic'],
+    ];
+    for (const [host, ...routes] of all38Hosts) {
+      expect(matches(`https://${host}/`), host).toBe(true);
+      expect(matches(`https://www.${host}/?q=test`), host).toBe(true);
+      for (const route of routes) {
+        expect(matches(`https://${host}${route}`), host + route).toBe(true);
+        expect(matches(`https://www.${host}${route}`), host + route).toBe(true);
+      }
+      expect(matches(`https://${host}/searchfoo`), host).toBe(false);
+      expect(matches(`https://${host}/account`), host).toBe(false);
+    }
+  });
   it('never blocks the Chrome Web Store in an allowlist session', () => {
     // The store is how the browser gets connected in the first place. A
     // session that blocks it tells the user to install an extension on a

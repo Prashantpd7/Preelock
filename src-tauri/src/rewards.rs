@@ -404,6 +404,10 @@ mod tests {
             complete_notified: false,
             inactivity_notified: false,
             break_notified: false,
+            preparing_since_ms: None,
+            preparing_error: None,
+            preparing_had_connected_browser: false,
+            extension_bypassed: false,
         }
     }
 

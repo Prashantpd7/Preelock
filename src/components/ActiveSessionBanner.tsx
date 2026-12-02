@@ -8,6 +8,7 @@ import {
   liveRemainingMs,
   liveSession,
   pomodoroBreak,
+  stuckPreparingControls,
 } from '../services/activeSession';
 import { useFocusSetup } from '../hooks/useFocusSetup';
 import { ActiveSessionDetailsModal } from './ActiveSessionDetailsModal';
@@ -25,6 +26,8 @@ import { Modal } from './SettingsControls';
 export function ActiveSessionBanner() {
   const { sessions, browser } = useAppStore((s) => s.data);
   const execute = useAppStore((s) => s.execute);
+  const cancelErroredSession = useAppStore((s) => s.cancelErroredSession);
+  const isEngineDown = useAppStore((s) => s.isEngineDown);
   const busy = useAppStore((s) => s.busy);
   const startingSession = useAppStore((s) => s.startingSession);
   const setStartingSession = useAppStore((s) => s.setStartingSession);
@@ -120,19 +123,28 @@ export function ActiveSessionBanner() {
   // head buttons behave. The details popup stays read-only.)
   const committed = session.focus?.mode !== 'standard';
   const frozen = !!session.focus?.frozen?.enabled;
+  const stuckControls = stuckPreparingControls(session, browser, {
+    isEngineDown,
+  });
   const canPause =
     session.status === 'running' &&
     session.allow_pause &&
     !committed &&
     !frozen;
   const canResume = session.status === 'paused';
-  const canEnd = isLiveSessionStatus(session.status) && !committed && !frozen;
+  const canEnd =
+    isLiveSessionStatus(session.status) &&
+    !committed &&
+    !frozen &&
+    !stuckControls.showCancelSession;
   // YouTube blocking option was selected during session creation
   const usesYouTubeBlocking = hasYouTubeRules(session.focus);
   // Show "Connect browser to use YouTube" only when YouTube blocking
-  // was selected and the browser extension is currently disconnected.
+  // was selected on a running (non-bypassed) session and the extension
+  // is currently disconnected.
   const showYtReconnect =
-    isLiveSessionStatus(session.status) &&
+    session.status === 'running' &&
+    !session.extension_bypassed &&
     !inGrace &&
     usesYouTubeBlocking &&
     !browser?.connected;
@@ -185,9 +197,11 @@ export function ActiveSessionBanner() {
               <p className="small muted">
                 {inGrace
                   ? 'Blocking begins when the countdown ends. Finish up — nothing is blocked yet.'
-                  : session.status === 'preparing'
-                    ? 'Waiting for the browser extension to connect…'
-                    : 'Distracting apps and websites stay blocked until this session ends.'}
+                  : stuckControls.problemText
+                    ? stuckControls.problemText
+                    : session.status === 'preparing'
+                      ? 'Waiting for the browser extension to connect…'
+                      : 'Distracting apps and websites stay blocked until this session ends.'}
               </p>
             )}
           </div>
@@ -274,8 +288,44 @@ export function ActiveSessionBanner() {
                 Connect browser to use YouTube
               </button>
             )}
-            {(canPause || canResume || canEnd) && (
+            {(canPause ||
+              canResume ||
+              canEnd ||
+              stuckControls.showContinueWithoutExtension ||
+              stuckControls.showCancelSession) && (
               <div className="row controls active-session-controls">
+                {stuckControls.showContinueWithoutExtension && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void execute({
+                        type: 'continue_without_extension',
+                        id: session.id,
+                      });
+                    }}
+                  >
+                    Continue without extension
+                  </button>
+                )}
+                {stuckControls.showCancelSession && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={busy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (isEngineDown) {
+                        void cancelErroredSession(session.id);
+                      } else {
+                        void execute({ type: 'end_session', id: session.id });
+                      }
+                    }}
+                  >
+                    Cancel session
+                  </button>
+                )}
                 {canPause && (
                   <button
                     type="button"

@@ -5,14 +5,19 @@ import {
 } from './adult-domains.js';
 import {
   ADULT_RULE_ID_BASE,
+  CUSTOM_RULE_ID,
   DISTRACTING_DOMAINS,
   DISTRACTING_RULE_ID,
+  DISTRACTING_SITE_OPTIONS,
+  WEBSITE_CONTROL_DEFINITIONS,
   WEBSITE_CONTROL_RULE_PRIORITY,
   compileWebsiteControlRules,
   countActiveWebsiteControls,
+  countSelectedDistractingOptions,
   isExcludedWebsiteControlsHost,
   isWebsiteControlRuleId,
   normalizeWebsiteControls,
+  parseCustomWebsiteInput,
   websiteControlBlockCategory,
 } from './website-controls.js';
 
@@ -205,5 +210,226 @@ describe('Website Controls configuration, domain lists, and DNR compilation', ()
     expect(adultRules.length).toBe(Math.ceil(adultDomains.length / 5000));
     const flatDomains = adultRules.flatMap((r) => r.condition.requestDomains);
     expect(flatDomains.length).toBe(adultDomains.length);
+  });
+
+  it('orders Website Controls as Distracting, Custom, then Adult', () => {
+    expect(WEBSITE_CONTROL_DEFINITIONS.map((d) => d.key)).toEqual([
+      'blockDistractingWebsites',
+      'blockCustomWebsites',
+      'blockAdultWebsites',
+    ]);
+  });
+
+  it('parses full page URLs to whole websites and repairs unambiguous manual URL typos', () => {
+    // Page URLs collapse to whole site domain
+    expect(
+      parseCustomWebsiteInput(
+        'https://www.reddit.com/r/videos/comments/12345/?utm_source=share#top',
+      ),
+    ).toEqual({ domain: 'reddit.com', correctedFrom: null, error: null });
+    expect(
+      parseCustomWebsiteInput('https://old.reddit.com/r/programming'),
+    ).toEqual({ domain: 'reddit.com', correctedFrom: null, error: null });
+    expect(
+      parseCustomWebsiteInput('https://en.wikipedia.org/wiki/TypeScript'),
+    ).toEqual({ domain: 'wikipedia.org', correctedFrom: null, error: null });
+    expect(parseCustomWebsiteInput('https://www.bbc.co.uk/news/world')).toEqual(
+      { domain: 'bbc.co.uk', correctedFrom: null, error: null },
+    );
+    expect(
+      parseCustomWebsiteInput('https://docs.google.com/document/d/abc'),
+    ).toEqual({
+      domain: 'docs.google.com',
+      correctedFrom: null,
+      error: null,
+    });
+
+    // Scheme & punctuation mistakes
+    expect(parseCustomWebsiteInput('htps://www.reddit.com/r/all')).toEqual({
+      domain: 'reddit.com',
+      correctedFrom: null,
+      error: null,
+    });
+    expect(parseCustomWebsiteInput('https//x.com/home')).toEqual({
+      domain: 'x.com',
+      correctedFrom: null,
+      error: null,
+    });
+    expect(parseCustomWebsiteInput('www,netflix,com/browse')).toEqual({
+      domain: 'netflix.com',
+      correctedFrom: null,
+      error: null,
+    });
+    expect(
+      parseCustomWebsiteInput('  "https:\\\\www.twitch.tv\\directory" '),
+    ).toEqual({
+      domain: 'twitch.tv',
+      correctedFrom: null,
+      error: null,
+    });
+
+    // TLD & spelling typos on known sites
+    expect(parseCustomWebsiteInput('reddit.con')).toEqual({
+      domain: 'reddit.com',
+      correctedFrom: 'reddit.con',
+      error: null,
+    });
+    expect(
+      parseCustomWebsiteInput('https://www.instagarm.com/reels/123'),
+    ).toEqual({
+      domain: 'instagram.com',
+      correctedFrom: 'instagarm.com',
+      error: null,
+    });
+    expect(parseCustomWebsiteInput('facebok.com')).toEqual({
+      domain: 'facebook.com',
+      correctedFrom: 'facebok.com',
+      error: null,
+    });
+    expect(parseCustomWebsiteInput('redditt.com')).toEqual({
+      domain: 'reddit.com',
+      correctedFrom: 'redditt.com',
+      error: null,
+    });
+    expect(parseCustomWebsiteInput('twich')).toEqual({
+      domain: 'twitch.tv',
+      correctedFrom: 'twich',
+      error: null,
+    });
+    expect(parseCustomWebsiteInput('www.bbc.co.ul/sport')).toEqual({
+      domain: 'bbc.co.uk',
+      correctedFrom: 'bbc.co.ul',
+      error: null,
+    });
+
+    // Distinct valid short or real websites must NOT be rewritten
+    expect(parseCustomWebsiteInput('kick.com')).toEqual({
+      domain: 'kick.com',
+      correctedFrom: null,
+      error: null,
+    });
+    expect(parseCustomWebsiteInput('reddot.com')).toEqual({
+      domain: 'reddot.com',
+      correctedFrom: null,
+      error: null,
+    });
+
+    // Invalid / local addresses rejected cleanly
+    expect(parseCustomWebsiteInput('').domain).toBeNull();
+    expect(parseCustomWebsiteInput('not a valid url').domain).toBeNull();
+    expect(parseCustomWebsiteInput('http://localhost:3000').domain).toBeNull();
+    expect(parseCustomWebsiteInput('http://127.0.0.1:47832').domain).toBeNull();
+  });
+
+  it('compiles and evaluates custom website blocking independently of adult and distracting rules', () => {
+    const customControls = normalizeWebsiteControls({
+      blockCustomWebsites: true,
+      customWebsites: ['reddit.com', 'twitch.tv'],
+    });
+
+    expect(
+      websiteControlBlockCategory(
+        'https://old.reddit.com/r/all',
+        customControls,
+      ),
+    ).toBe('website_custom');
+    expect(
+      websiteControlBlockCategory(
+        'https://www.twitch.tv/streamer',
+        customControls,
+      ),
+    ).toBe('website_custom');
+    expect(
+      websiteControlBlockCategory(
+        'https://github.com/preelock',
+        customControls,
+      ),
+    ).toBeNull();
+
+    const rules = compileWebsiteControlRules(customControls, adultDomains);
+    expect(rules).toHaveLength(1);
+    expect(rules[0].id).toBe(CUSTOM_RULE_ID);
+    expect(isWebsiteControlRuleId(CUSTOM_RULE_ID)).toBe(true);
+    expect(rules[0].condition.requestDomains).toEqual([
+      'reddit.com',
+      'twitch.tv',
+    ]);
+
+    // Turning off custom toggle stops enforcement without losing saved sites
+    const disabledControls = normalizeWebsiteControls({
+      ...customControls,
+      blockCustomWebsites: false,
+    });
+    expect(disabledControls.customWebsites).toEqual([
+      'reddit.com',
+      'twitch.tv',
+    ]);
+    expect(
+      websiteControlBlockCategory('https://reddit.com/', disabledControls),
+    ).toBeNull();
+    expect(compileWebsiteControlRules(disabledControls, adultDomains)).toEqual(
+      [],
+    );
+  });
+
+  it('supports customizable distracting websites selection while keeping YouTube and WhatsApp excluded', () => {
+    for (const opt of DISTRACTING_SITE_OPTIONS) {
+      for (const domain of opt.domains) {
+        expect(isExcludedWebsiteControlsHost(domain)).toBe(false);
+      }
+    }
+
+    const customDistracting = normalizeWebsiteControls({
+      blockDistractingWebsites: true,
+      distractingWebsites: [
+        'tiktok.com',
+        'x.com',
+        'twitter.com',
+        'youtube.com',
+      ],
+    });
+    expect(customDistracting.distractingWebsites).toEqual([
+      'tiktok.com',
+      'x.com',
+      'twitter.com',
+    ]);
+    expect(countSelectedDistractingOptions(customDistracting)).toBe(2);
+
+    expect(
+      websiteControlBlockCategory(
+        'https://www.tiktok.com/@creator',
+        customDistracting,
+      ),
+    ).toBe('website_distracting');
+    expect(
+      websiteControlBlockCategory('https://x.com/home', customDistracting),
+    ).toBe('website_distracting');
+    expect(
+      websiteControlBlockCategory(
+        'https://www.instagram.com/',
+        customDistracting,
+      ),
+    ).toBeNull();
+
+    const rules = compileWebsiteControlRules(customDistracting, adultDomains);
+    expect(rules).toHaveLength(1);
+    expect(rules[0].id).toBe(DISTRACTING_RULE_ID);
+    expect(rules[0].condition.requestDomains).toEqual([
+      'tiktok.com',
+      'twitter.com',
+      'x.com',
+    ]);
+
+    // Turning off master switch keeps selections intact and clears DNR rule.
+    const toggledOff = normalizeWebsiteControls({
+      ...customDistracting,
+      blockDistractingWebsites: false,
+    });
+    expect(toggledOff.distractingWebsites).toEqual([
+      'tiktok.com',
+      'x.com',
+      'twitter.com',
+    ]);
+    expect(compileWebsiteControlRules(toggledOff, adultDomains)).toEqual([]);
   });
 });

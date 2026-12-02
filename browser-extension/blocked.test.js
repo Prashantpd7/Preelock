@@ -90,6 +90,17 @@ describe('blocked.js', () => {
     );
     expect(distDoc.getElementById('reason').hidden).toBe(false);
     expect(distDoc.getElementById('hint').hidden).toBe(true);
+
+    const customDoc = render('h=www.reddit.com&k=website_custom');
+    expect(customDoc.title).toBe('Custom Website blocked \u00b7 Preelock');
+    expect(customDoc.getElementById('title').textContent).toBe(
+      'Custom Website blocked',
+    );
+    expect(customDoc.getElementById('reason').textContent).toBe(
+      'Blocked domain: reddit.com',
+    );
+    expect(customDoc.getElementById('reason').hidden).toBe(false);
+    expect(customDoc.getElementById('hint').hidden).toBe(true);
   });
   it('shows the entertainment copy when entertainment content is blocked', () => {
     const doc = render('k=youtube&m=entertainment');

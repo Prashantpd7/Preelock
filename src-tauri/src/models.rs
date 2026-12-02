@@ -146,6 +146,24 @@ pub struct Session {
     /// and by RestartSession, like the grace marker.
     #[serde(default)]
     pub break_notified: bool,
+    /// Wall-clock timestamp (epoch ms) when the session entered `Preparing`,
+    /// used to enforce the 15-second extension acknowledgement timeout.
+    #[serde(default)]
+    pub preparing_since_ms: Option<i64>,
+    /// Surfaced reason when `Preparing` times out or the browser extension
+    /// reports an error preventing rule acknowledgement.
+    #[serde(default)]
+    pub preparing_error: Option<String>,
+    /// True when the session entered `Preparing` with at least one connected
+    /// browser extension at start, so the UI knows whether "Continue without
+    /// extension" applies if the extension later becomes unreachable.
+    #[serde(default)]
+    pub preparing_had_connected_browser: bool,
+    /// True once the user chose "Continue without extension" for a stuck
+    /// `Preparing` session: the session runs with native OS blocking and
+    /// skips extension acknowledgement / fail-closed browser blocking.
+    #[serde(default)]
+    pub extension_bypassed: bool,
     /// Durable persistence metadata: intended end wall-clock timestamp,
     /// per-occurrence schedule key (anti-duplicate restart guard),
     /// last durable checkpoint & enforcement confirmation timestamps,
@@ -382,6 +400,9 @@ pub enum Action {
         lock_password: Option<String>,
     },
     StartSession {
+        id: String,
+    },
+    ContinueWithoutExtension {
         id: String,
     },
     PauseSession {

@@ -49,4 +49,119 @@ describe('engine-down banner', () => {
     await useAppStore.getState().refresh();
     expect(useAppStore.getState().isEngineDown).toBe(false);
   });
+
+  it('clearSessionBlocks uses the session-only escape and refreshes (never flushSystemBlocks)', async () => {
+    const flush = vi.spyOn(api, 'flushSystemBlocks').mockResolvedValue();
+    const cancel = vi.spyOn(api, 'cancelStuckSession').mockResolvedValue();
+    vi.spyOn(api, 'snapshot').mockResolvedValue(useAppStore.getState().data);
+    await expect(useAppStore.getState().clearSessionBlocks()).resolves.toBe(
+      true,
+    );
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(flush).not.toHaveBeenCalled();
+    expect(useAppStore.getState().error).toBeNull();
+  });
+
+  it('helper socket errors from a live engine surface as a real error instead of flashing the engine-down banner', async () => {
+    const helperErr =
+      'The Blocking Helper did not answer: Socket connection error: No such file or directory (os error 2) Nothing was blocked and the session was not started.';
+    vi.spyOn(api, 'execute').mockRejectedValue(new Error(helperErr));
+    await expect(
+      useAppStore.getState().execute({ type: 'start_session', id: 's1' }),
+    ).resolves.toBe(false);
+    expect(useAppStore.getState().isEngineDown).toBe(false);
+    expect(useAppStore.getState().error).toBe(helperErr);
+  });
+
+  it('helper timeout errors from a live engine do not flash the engine-down banner', async () => {
+    const helperTimeout =
+      'The Blocking Helper did not answer: Read failed: timed out Nothing was blocked and the session was not started.';
+    vi.spyOn(api, 'execute').mockRejectedValue(new Error(helperTimeout));
+    await expect(
+      useAppStore.getState().execute({ type: 'start_session', id: 's1' }),
+    ).resolves.toBe(false);
+    expect(useAppStore.getState().isEngineDown).toBe(false);
+    expect(useAppStore.getState().error).toBe(helperTimeout);
+  });
+
+  it('cancelStuckSession ends the phantom session without the engine', async () => {
+    const cancel = vi.spyOn(api, 'cancelStuckSession').mockResolvedValue();
+    vi.spyOn(api, 'snapshot').mockResolvedValue(useAppStore.getState().data);
+    await expect(useAppStore.getState().cancelStuckSession()).resolves.toBe(
+      true,
+    );
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('escape buttons surface a real failure as an error', async () => {
+    vi.spyOn(api, 'cancelStuckSession').mockRejectedValue(
+      new Error('Flush failed: hosts file busy.'),
+    );
+    await expect(useAppStore.getState().cancelStuckSession()).resolves.toBe(
+      false,
+    );
+    expect(useAppStore.getState().error).toBe('Flush failed: hosts file busy.');
+  });
+
+  it('togglePower uses turnPreelockOff fallback when turning off and surfaces failures instead of silently ignoring', async () => {
+    const pausedSnap = {
+      ...structuredClone(useAppStore.getState().data),
+      preferences: {
+        ...useAppStore.getState().data.preferences,
+        paused: true,
+      },
+    };
+    const offSpy = vi
+      .spyOn(api, 'turnPreelockOff')
+      .mockResolvedValue(pausedSnap);
+
+    await expect(useAppStore.getState().togglePower()).resolves.toBe(true);
+    expect(offSpy).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().data.preferences.paused).toBe(true);
+
+    // Turning back on uses execute({ type: 'toggle_power' }).
+    const activeSnap = {
+      ...structuredClone(pausedSnap),
+      preferences: { ...pausedSnap.preferences, paused: false },
+    };
+    const execSpy = vi.spyOn(api, 'execute').mockResolvedValue(activeSnap);
+    await expect(useAppStore.getState().togglePower()).resolves.toBe(true);
+    expect(execSpy).toHaveBeenCalledWith({ type: 'toggle_power' });
+
+    // A failure when turning off surfaces the error cleanly.
+    offSpy.mockRejectedValueOnce(new Error('Permission denied writing hosts'));
+    await expect(useAppStore.getState().togglePower()).resolves.toBe(false);
+    expect(useAppStore.getState().error).toBe(
+      'Permission denied writing hosts',
+    );
+  });
+
+  it('does not flash engine-down banner or error toast during initial cold-start warmup', async () => {
+    useAppStore.setState({
+      loading: true,
+      isEngineDown: false,
+      error: null,
+    });
+    vi.spyOn(api, 'snapshot')
+      .mockRejectedValueOnce(
+        new Error('Background engine is still starting up.'),
+      )
+      .mockRejectedValueOnce(
+        new Error('Background engine spawn cooldown active'),
+      )
+      .mockResolvedValueOnce(useAppStore.getState().data);
+
+    await useAppStore.getState().refresh();
+    expect(useAppStore.getState().isEngineDown).toBe(false);
+    expect(useAppStore.getState().error).toBeNull();
+    expect(useAppStore.getState().loading).toBe(true);
+
+    await useAppStore.getState().refresh();
+    expect(useAppStore.getState().isEngineDown).toBe(false);
+    expect(useAppStore.getState().error).toBeNull();
+
+    await useAppStore.getState().refresh();
+    expect(useAppStore.getState().isEngineDown).toBe(false);
+    expect(useAppStore.getState().loading).toBe(false);
+  });
 });
