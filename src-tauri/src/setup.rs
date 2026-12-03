@@ -5,6 +5,9 @@ use tauri::Manager;
 pub const EXTENSION_STORE_URL: &str =
     "https://chromewebstore.google.com/detail/preelock/pfdhedjbablcphabdakgmdkiijddhepd";
 
+/// Official Preelock website: documentation and how to contact support.
+const WEBSITE_URL: &str = "https://preelock.vercel.app";
+
 /// Bundle id of the user's default browser (macOS), via LaunchServices.
 #[cfg(target_os = "macos")]
 pub fn default_browser_id() -> Option<String> {
@@ -205,6 +208,10 @@ pub fn open(app: &tauri::AppHandle, target: &str, browser_id: &str) -> Result<()
             "browser_download" => {
                 cmd.arg(browser_download_url(browser_id)?);
             }
+            // Official Preelock website, opened in the default browser.
+            "website" => {
+                cmd.arg(WEBSITE_URL);
+            }
             // Bring the browser the user just chose to the front. `open -b`
             // activates the running instance instead of starting a second
             // copy, so no extra window is created.
@@ -302,6 +309,11 @@ pub fn open(app: &tauri::AppHandle, target: &str, browser_id: &str) -> Result<()
                 cmd = std::process::Command::new("explorer.exe");
                 cmd.arg(browser_download_url(browser_id)?);
             }
+            // Official Preelock website, opened in the default browser.
+            "website" => {
+                cmd = std::process::Command::new("explorer.exe");
+                cmd.arg(WEBSITE_URL);
+            }
             // Chromium browsers are single-instance: starting an installed
             // executable hands off to the running copy rather than opening a
             // second window.
@@ -342,7 +354,9 @@ pub fn open(app: &tauri::AppHandle, target: &str, browser_id: &str) -> Result<()
 }
 #[cfg(test)]
 mod download_links {
-    use super::{browser_download_url, default_browser_id, launch_target, EXTENSION_STORE_URL};
+    use super::{
+        browser_download_url, default_browser_id, launch_target, EXTENSION_STORE_URL, WEBSITE_URL,
+    };
 
     #[test]
     fn extension_store_url_is_official_chrome_web_store() {
@@ -350,6 +364,11 @@ mod download_links {
             EXTENSION_STORE_URL,
             "https://chromewebstore.google.com/detail/preelock/pfdhedjbablcphabdakgmdkiijddhepd"
         );
+    }
+
+    #[test]
+    fn website_link_is_the_official_https_site() {
+        assert_eq!(WEBSITE_URL, "https://preelock.vercel.app");
     }
 
     #[test]

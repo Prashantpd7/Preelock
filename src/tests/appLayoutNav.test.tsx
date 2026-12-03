@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { AppLayout } from '../layouts/AppLayout';
+import { Modal } from '../components/SettingsControls';
 import { useAppStore } from '../state/store';
 import { api, emptySnapshot } from '../services/api';
 
@@ -15,6 +16,29 @@ beforeEach(() => {
 });
 
 describe('AppLayout navigation', () => {
+  it('closes and disables open dialogs while powered off', async () => {
+    const snapshot = structuredClone(emptySnapshot);
+    useAppStore.setState({ data: snapshot });
+    const { container, unmount } = render(
+      <Modal title="Update available">Update details</Modal>,
+    );
+    const dialog = container.querySelector('dialog');
+    await waitFor(() => expect(dialog).toHaveAttribute('open'));
+
+    useAppStore.setState({
+      data: {
+        ...snapshot,
+        preferences: { ...snapshot.preferences, paused: true },
+      },
+    });
+
+    await waitFor(() => {
+      expect(dialog).not.toHaveAttribute('open');
+      expect(dialog).toHaveAttribute('inert');
+    });
+    unmount();
+  });
+
   it('has no Activity nav item', () => {
     const { unmount } = render(
       <MemoryRouter initialEntries={['/']}>
@@ -36,6 +60,27 @@ describe('AppLayout navigation', () => {
       'Settings',
     ]) {
       expect(screen.getByRole('link', { name: label })).toBeInTheDocument();
+    }
+    unmount();
+  });
+
+  it('enables every nav item including Settings when powered on', () => {
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+    for (const label of [
+      'Dashboard',
+      'Focus Sessions',
+      'Tasks',
+      'Analytics',
+      'Screen Time',
+      'Settings',
+    ]) {
+      const link = screen.getByRole('link', { name: label });
+      expect(link).not.toHaveAttribute('inert');
+      expect(link).not.toHaveClass('is-powered-off-dim');
     }
     unmount();
   });
@@ -62,7 +107,7 @@ describe('AppLayout navigation', () => {
     unmount();
   });
 
-  it('applies dimmed and inert state to non-Settings views while keeping Settings and escape banners accessible when powered off', () => {
+  it('dims and disables every nav item including Settings while keeping the power button and escape banners accessible when powered off', () => {
     useAppStore.setState({
       isEngineDown: true,
       data: {
@@ -96,15 +141,73 @@ describe('AppLayout navigation', () => {
     const engineBanner = container.querySelector('.background-engine-banner');
 
     expect(dashboardLink).toHaveAttribute('inert');
-    expect(settingsLink).not.toHaveAttribute('inert');
+    for (const label of [
+      'Focus Sessions',
+      'Tasks',
+      'Analytics',
+      'Screen Time',
+    ]) {
+      expect(screen.getByRole('link', { name: label })).toHaveAttribute(
+        'inert',
+      );
+    }
+    // Settings is powered off like every other destination, and is dimmed
+    // and non-clickable exactly the way the rest of the sidebar is.
+    expect(settingsLink).toHaveAttribute('inert');
+    expect(settingsLink).toHaveClass('is-powered-off-dim');
+    // The power button is the only sidebar control that stays live.
+    expect(button).not.toHaveAttribute('inert');
     expect(mainPages).toHaveAttribute('inert');
-    expect(mainShell).not.toHaveAttribute('inert');
+    expect(mainShell).toHaveAttribute('inert');
+    expect(mainShell).toHaveClass('is-powered-off-dim');
+    expect(mainShell?.querySelectorAll('button').length).toBeGreaterThan(0);
     expect(engineBanner).toBeInTheDocument();
-    expect(
-      screen.getByRole('button', { name: 'Cancel stuck session' }),
-    ).not.toBeDisabled();
 
     unmount();
+  });
+
+  it('blocks Settings tabs, page links, and controls while powered off but allows the power button', () => {
+    const togglePower = vi.fn().mockResolvedValue(true);
+    useAppStore.setState({
+      togglePower,
+      data: {
+        ...structuredClone(emptySnapshot),
+        preferences: {
+          theme: 'dark',
+          default_minutes: 25,
+          paused: true,
+        },
+      },
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/settings']}>
+        <AppLayout />
+      </MemoryRouter>,
+    );
+
+    for (const tab of [
+      'General',
+      'Focus',
+      'Alerts',
+      'Connections',
+      'Data & help',
+    ]) {
+      fireEvent.click(screen.getByRole('button', { name: tab }));
+      expect(
+        screen.getByRole('heading', { name: 'General' }),
+      ).toBeInTheDocument();
+    }
+
+    fireEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Light' }));
+    expect(
+      screen.getByRole('heading', { name: 'General' }),
+    ).toBeInTheDocument();
+    expect(useAppStore.getState().data.preferences.theme).toBe('dark');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Turn Preelock On' }));
+    expect(togglePower).toHaveBeenCalledTimes(1);
   });
 
   it('offers engine-free session-only escapes on the engine-down banner', async () => {

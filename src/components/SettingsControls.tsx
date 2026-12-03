@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { X, Check } from 'lucide-react';
+import { useAppStore } from '../state/store';
 export function SettingRow({
   title,
   hint,
@@ -88,8 +89,19 @@ export function Modal({
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const isPaused = useAppStore((s) => Boolean(s.data?.preferences?.paused));
   useEffect(() => {
     const el = ref.current;
+    if (isPaused) {
+      if (el?.open) {
+        if (el.close) {
+          el.close();
+        } else {
+          el.removeAttribute('open');
+        }
+      }
+      return;
+    }
     if (el?.showModal) {
       el.showModal();
     } else {
@@ -100,17 +112,24 @@ export function Modal({
     }
     return () => {
       if (el?.close) {
-        el.close();
+        if (el.open) el.close();
       } else {
         el?.removeAttribute('open');
       }
     };
-  }, []);
+  }, [isPaused]);
   return (
     <dialog
       ref={ref}
       tabIndex={-1}
-      className={className ? `settings-dialog ${className}` : 'settings-dialog'}
+      className={[
+        'settings-dialog',
+        className,
+        isPaused ? 'is-powered-off-dim' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      inert={isPaused ? true : undefined}
       aria-label={title}
       onCancel={(e) => {
         if (hideClose) {

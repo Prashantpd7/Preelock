@@ -101,6 +101,21 @@ pub fn validate_preferences(mut p: Preferences) -> Result<Preferences, String> {
     p.category_overrides.retain(|key, value| {
         key.len() <= 500 && matches!(value.as_str(), "Distracting" | "Productive" | "Others")
     });
+    // Screen Time removed names: keys are `day|kind|target`, one per row
+    // the user hid on one date. A bad key drops instead of failing the
+    // save, and duplicates collapse.
+    p.screen_time_hidden_names.retain(|key| {
+        let mut parts = key.splitn(3, '|');
+        let day = parts.next().and_then(|day| day.parse::<i64>().ok());
+        let kind = parts.next();
+        let target = parts.next();
+        key.len() <= 500
+            && day.is_some()
+            && matches!(kind, Some("app") | Some("site"))
+            && target.is_some_and(|target| !target.is_empty())
+    });
+    p.screen_time_hidden_names.sort();
+    p.screen_time_hidden_names.dedup();
     Ok(p)
 }
 #[derive(Serialize, Deserialize)]
@@ -186,6 +201,22 @@ fn csv_cell(s: &str) -> String {
         s.into()
     };
     format!("\"{}\"", value.replace('"', "\"\""))
+}
+/// Screen Time names the user hid must never leave the app, so exports
+/// carry "Unknown" in their place. Applied to the snapshot the export
+/// is built from, before anything is written: the row, its time and its
+/// target stay in the file, only the name is replaced. Keys are per
+/// date, so the same app/website on another date keeps its name.
+fn hide_removed_names(data: &mut Snapshot) {
+    if data.preferences.screen_time_hidden_names.is_empty() {
+        return;
+    }
+    for bucket in &mut data.screen_time_usage {
+        let key = format!("{}|{}|{}", bucket.day_ms, bucket.kind, bucket.target);
+        if data.preferences.screen_time_hidden_names.contains(&key) {
+            bucket.name = "Unknown".into();
+        }
+    }
 }
 fn csv(data: &Snapshot) -> String {
     let mut out="Session,Status,Started (Unix ms),Ended (Unix ms),Focus seconds,Target minutes,Timing method\r\n".to_string();
@@ -507,7 +538,8 @@ pub fn run(app: &tauri::AppHandle, action: SettingsAction) -> Result<Value, Stri
             if path.is_empty() {
                 return Ok(json!({"cancelled":true}));
             }
-            let data = client.backup()?;
+            let mut data = client.backup()?;
+            hide_removed_names(&mut data);
             let content = if export {
                 csv(&data)
             } else {
@@ -539,7 +571,9 @@ pub fn run(app: &tauri::AppHandle, action: SettingsAction) -> Result<Value, Stri
                 .app_data_dir()
                 .map_err(|e| e.to_string())?
                 .join(format!("before-restore-{}.json", clock::now()));
-            std::fs::write(recovery, backup_json(client.backup()?)?).map_err(|e| e.to_string())?;
+            let mut before_restore = client.backup()?;
+            hide_removed_names(&mut before_restore);
+            std::fs::write(recovery, backup_json(before_restore)?).map_err(|e| e.to_string())?;
             client.replace_data(data)?;
             let mut r = runtime.lock().map_err(|_| "Settings unavailable.")?;
             *r = Runtime::default();
@@ -625,6 +659,68 @@ mod tests {
             Some("Productive")
         );
         assert!(!p.category_overrides.contains_key("bogus.example"));
+    }
+    #[test]
+    fn hidden_screen_time_names_export_as_unknown() {
+        let day = 1_700_000_000_000i64;
+        let mut data = Snapshot {
+            preferences: Preferences {
+                screen_time_hidden_names: vec![format!("{day}|app|com.example.app")],
+                ..Preferences::default()
+            },
+            screen_time_usage: vec![
+                crate::models::ScreenTimeBucket {
+                    day_ms: day,
+                    kind: "app".into(),
+                    target: "com.example.app".into(),
+                    name: "Secret App".into(),
+                    ms: 60_000,
+                },
+                crate::models::ScreenTimeBucket {
+                    day_ms: day,
+                    kind: "site".into(),
+                    target: "example.com".into(),
+                    name: "Example Site".into(),
+                    ms: 30_000,
+                },
+                // Same app on another date keeps its name.
+                crate::models::ScreenTimeBucket {
+                    day_ms: day + 86_400_000,
+                    kind: "app".into(),
+                    target: "com.example.app".into(),
+                    name: "Secret App".into(),
+                    ms: 1_000,
+                },
+            ],
+            ..Snapshot::default()
+        };
+        hide_removed_names(&mut data);
+        assert_eq!(data.screen_time_usage[0].name, "Unknown");
+        assert_eq!(data.screen_time_usage[0].ms, 60_000);
+        assert_eq!(data.screen_time_usage[1].name, "Example Site");
+        assert_eq!(data.screen_time_usage[2].name, "Secret App");
+    }
+    #[test]
+    fn screen_time_hidden_names_survive_validation_and_bad_keys_drop() {
+        let p = Preferences {
+            screen_time_hidden_names: vec![
+                "1700000000000|app|com.example.app".into(),
+                "1700000000000|site|example.com".into(),
+                "1700000000000|app|com.example.app".into(),
+                "not-a-day|app|com.example.app".into(),
+                "1700000000000|bogus|com.example.app".into(),
+                "1700000000000|app|".into(),
+            ],
+            ..Preferences::default()
+        };
+        let p = validate_preferences(p).unwrap();
+        assert_eq!(
+            p.screen_time_hidden_names,
+            vec![
+                "1700000000000|app|com.example.app".to_string(),
+                "1700000000000|site|example.com".to_string(),
+            ]
+        );
     }
     #[test]
     fn rejects_invalid_preferences() {

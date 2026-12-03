@@ -110,6 +110,11 @@ export interface Preferences {
    *  Checked before the built-in mapping everywhere the Screen Time
    *  page categorizes usage, so a correction re-colors past days too. */
   category_overrides?: Record<string, 'Distracting' | 'Productive' | 'Others'>;
+  /** Screen Time names the user removed, keyed per day and row as
+   *  `${day_ms}|${kind}|${target}`. Only that row's name, icon and
+   *  category are hidden for that date; the recorded time is never
+   *  touched. */
+  screen_time_hidden_names?: string[];
   paused?: boolean;
   onboarding_completed?: boolean;
 }

@@ -81,7 +81,7 @@ export function Settings({
       data.preferences.warning_minutes ?? preferenceDefaults.warning_minutes,
     ),
   });
-  const [dirty, setDirty] = useState(false);
+  const [pendingSave, setPendingSave] = useState<typeof draft | null>(null);
   const [emptyNumberFields, setEmptyNumberFields] = useState<Set<string>>(
     () => new Set(),
   );
@@ -99,7 +99,8 @@ export function Settings({
   const [preset, setPreset] = useState(false);
   const [presetName, setPresetName] = useState('');
   const [source, setSource] = useState('');
-  const disabled = !desktop || busy || working;
+  // An auto-save must never disable the control the user is editing.
+  const disabled = !desktop || working || (busy && !pendingSave);
   useEffect(() => {
     if (!desktop) return;
     const load = () => {
@@ -115,10 +116,37 @@ export function Settings({
     key: K,
     value: (typeof draft)[K],
   ) {
-    setDraft((p) => ({ ...p, [key]: value }));
-    setDirty(true);
+    const next = { ...draft, [key]: value };
+    setDraft(next);
     setNotice('');
+    setPendingSave(next);
   }
+  // Settings save themselves: every edit is written straight away. A newer
+  // edit replaces one that has not been written yet, so nothing the user
+  // changes is dropped.
+  useEffect(() => {
+    if (!pendingSave) return;
+    let cancelled = false;
+    void (async () => {
+      // Wait for any in-flight action instead of dropping the edit.
+      // execute() refuses to run while the store is busy, so an edit made
+      // during a slow action has to wait for it rather than be lost.
+      for (let i = 0; i < 800 && useAppStore.getState().busy; i += 1) {
+        if (cancelled) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      if (cancelled) return;
+      await execute({
+        type: 'update_preferences',
+        preferences: pendingSave,
+      });
+      if (cancelled) return;
+      setPendingSave((current) => (current === pendingSave ? null : current));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingSave, execute]);
   function updateNumberDraft(
     field: string,
     value: string,
@@ -131,7 +159,6 @@ export function Settings({
       return next;
     });
     if (value === '') {
-      setDirty(true);
       setNotice('');
       return;
     }
@@ -152,8 +179,6 @@ export function Settings({
         ),
       });
       setEmptyNumberFields(new Set());
-      setDirty(false);
-      setNotice('Saved');
       return true;
     }
     return false;
@@ -305,7 +330,7 @@ export function Settings({
                   label="Open at login"
                   checked={info.login_user_pref ?? false}
                   onChange={(v) =>
-                    void run({ type: 'login', enabled: v }, 'Saved')
+                    void run({ type: 'login', enabled: v })
                   }
                   disabled={disabled || info.login_user_pref === undefined}
                 />
@@ -609,9 +634,6 @@ export function Settings({
                       )}
                     </div>
                   </SettingRow>
-                  <p className="settings-footnote">
-                    Reminders work while Preelock is running.
-                  </p>
                 </>
               )}
             </section>
@@ -793,6 +815,17 @@ export function Settings({
                   {info.platform === 'windows' ? 'system tray' : 'menu bar'}.
                   When idle, use the tray icon to reopen or quit.
                 </p>
+                <p>
+                  For full documentation and support, visit our website at{' '}
+                  <button
+                    type="button"
+                    className="text-link"
+                    onClick={() => void api.openSetup('website')}
+                  >
+                    preelock.vercel.app
+                  </button>
+                  . If you still need help, you can contact us from the website.
+                </p>
               </div>
               <p className="settings-footnote">
                 Preelock {info.version ?? '0.4.0'} ·{' '}
@@ -808,16 +841,6 @@ export function Settings({
             <p role="status" className="settings-feedback">
               {notice}
             </p>
-          )}
-          {tab !== 'Connections' && (
-            <div className="settings-save">
-              <span className="muted small">
-                {dirty ? 'Unsaved changes' : 'Preferences saved'}
-              </span>
-              <button disabled={disabled || !dirty} onClick={() => void save()}>
-                Save changes
-              </button>
-            </div>
           )}
         </div>
       </div>
@@ -967,7 +990,6 @@ export function Settings({
                     ...useAppStore.getState().data.preferences,
                   });
                   setEmptyNumberFields(new Set());
-                  setDirty(false);
                   setConfirm(null);
                 }
               }}

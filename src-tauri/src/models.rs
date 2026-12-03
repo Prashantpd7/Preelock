@@ -246,6 +246,11 @@ pub struct Preferences {
     /// built-in mapping, so a correction re-colors past days too.
     /// Serde-default: saves from before this field load as empty.
     pub category_overrides: std::collections::HashMap<String, String>,
+    /// Screen Time names the user removed, keyed per day and row as
+    /// `day_ms|kind|target`. Only that row's name, icon and category
+    /// are hidden for that date; the recorded time is never touched.
+    /// Serde-default: saves from before this field load as empty.
+    pub screen_time_hidden_names: Vec<String>,
     /// Global pause / power off: when true, all Preelock services,
     /// notifications, and blocking are paused.
     #[serde(default)]
@@ -280,6 +285,7 @@ impl Default for Preferences {
             saved_setups: vec![],
             last_reminder_date: String::new(),
             category_overrides: std::collections::HashMap::new(),
+            screen_time_hidden_names: vec![],
             paused: false,
             onboarding_completed: false,
         }

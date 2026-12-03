@@ -399,12 +399,63 @@ describe('ActiveSessionBanner', () => {
     expect(
       screen.getByRole('button', { name: /Active session: Deep work/ }),
     ).toBeInTheDocument();
+    expect(document.querySelector('.active-session-banner')).toHaveClass(
+      'clickable',
+    );
     expect(screen.getByText('02:00')).toBeInTheDocument();
     expect(
       screen.getByText(
         'Distracting apps and websites stay blocked until this session ends.',
       ),
     ).toBeInTheDocument();
+  });
+
+  it('freezes the session timer while Preelock is off and resumes from that value', () => {
+    setData({
+      sessions: [
+        makeSession({
+          remaining_ms: 120_000,
+          deadline_ms: Date.now() + 60_000,
+        }),
+      ],
+      preferences: { theme: 'dark', default_minutes: 25, paused: true },
+    });
+    renderBanner();
+    // While off, the stored remaining time is shown instead of the deadline
+    // projection, so the timer does not keep counting down.
+    expect(screen.getByText('02:00')).toBeInTheDocument();
+    expect(screen.queryByText('01:00')).not.toBeInTheDocument();
+    // Turning Preelock back on re-arms the deadline from the paused value, so
+    // the timer resumes where it stopped rather than from the old projection.
+    act(() => {
+      useAppStore.setState((s) => ({
+        data: {
+          ...s.data,
+          preferences: { ...s.data.preferences, paused: false },
+          sessions: [
+            {
+              ...s.data.sessions[0],
+              deadline_ms: Date.now() + 120_000,
+            },
+          ],
+        },
+      }));
+    });
+    // The clock may tick a moment between setting the deadline and rendering,
+    // so accept the paused value's minute rather than the exact second.
+    expect(screen.getByText(/^02:0\d$/)).toBeInTheDocument();
+  });
+
+  it('dims the banner and makes it non-clickable while Preelock is off', () => {
+    setData({
+      sessions: [makeSession({ title: 'Deep work' })],
+      preferences: { theme: 'dark', default_minutes: 25, paused: true },
+    });
+    const { container } = renderBanner();
+    const banner = container.querySelector('.active-session-banner');
+    expect(banner).toHaveClass('is-powered-off-dim');
+    expect(banner).not.toHaveClass('clickable');
+    expect(banner).toHaveAttribute('inert');
   });
 
   it('updates the timer when the store refreshes', () => {

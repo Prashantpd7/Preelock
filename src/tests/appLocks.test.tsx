@@ -245,7 +245,9 @@ it('the app picker lists installed and used apps alphabetically, filters system 
   await user.click(screen.getByRole('button', { name: 'Blocked' }));
   await user.click(screen.getByRole('button', { name: 'Add app block' }));
   // The trigger defaults to the first app alphabetically (Alpha App).
-  const trigger = screen.getByRole('button', { name: 'Alpha App' });
+  const trigger = within(lockSection()).getByRole('button', {
+    name: 'Alpha App',
+  });
   await user.click(trigger);
   expect(
     screen.getAllByRole('option').map((option) => option.textContent),

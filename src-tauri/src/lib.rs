@@ -177,7 +177,21 @@ async fn execute(action: Action, app: tauri::AppHandle) -> Result<Snapshot, Stri
     let app_for_task = app.clone();
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
         enforce_action_integrity(&app_for_task, &action)?;
-        app_for_task.state::<IpcClient>().execute(action)
+        let client = app_for_task.state::<IpcClient>();
+        if matches!(
+            &action,
+            Action::TogglePower | Action::SetPower { enabled: true }
+        ) && client.ping().is_err()
+        {
+            let db_path = crate::cli::db_path(client.data_dir());
+            if crate::cli::load_snapshot_readonly(&db_path)?
+                .preferences
+                .paused
+            {
+                background::manual_restart_background(client.data_dir())?;
+            }
+        }
+        client.execute(action)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -906,20 +920,28 @@ fn turn_preelock_off_core(data_dir: &std::path::Path) -> Result<(models::Snapsho
         background::stop_background(data_dir);
     }
 
-    // Compute surviving non-session blocks BEFORE flipping preferences.paused = true,
-    // so active timed app locks and adult blocking survive the session-only clear.
-    let (surviving_app_locks, surviving_adult) = surviving_non_session_blocks_in_store(data_dir);
+    let mut cleanup_errors = Vec::new();
+    if let Err(error) = privileged_helper::unblock_everything("Preelock turned off") {
+        cleanup_errors.push(error);
+    }
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
+    if let Err(error) = crate::dns_proxy::handle_policy_update(None) {
+        cleanup_errors.push(error);
+    }
+
     let db_path = crate::cli::db_path(data_dir);
     let mut db = crate::database::Database::open(&db_path)?;
     let mut data = db.load()?;
     data.preferences.paused = true;
     db.save(&data)?;
 
-    if surviving_app_locks.is_empty() && !surviving_adult {
-        #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
-        let _ = crate::dns_proxy::handle_policy_update(None);
+    if !cleanup_errors.is_empty() {
+        return Err(format!(
+            "Preelock was turned off, but blocking cleanup failed: {}",
+            cleanup_errors.join("; ")
+        ));
     }
-    privileged_helper::clear_session_blocks_preserving(&surviving_app_locks, surviving_adult)?;
+
     Ok((data, true))
 }
 
@@ -938,7 +960,7 @@ async fn turn_preelock_off(app: tauri::AppHandle) -> Result<models::Snapshot, St
         show_in_window(
             &app_for_notice,
             "Preelock turned off",
-            "Background engine did not respond in time; session blocks were cleared directly.",
+            "Background engine did not respond in time; blocking was cleared directly.",
         );
     } else {
         show_in_window(&app_for_notice, "Preelock turned off", "Blocking paused.");
@@ -2418,15 +2440,15 @@ mod tests {
         assert_eq!(snapshot.sessions[2].status, models::Status::Completed);
         assert!(has_enforced_system_blocks_in_store(dir.path()));
 
-        // 4. turn_preelock_off_core fallback sets paused=true, clears only session
-        //    blocks, and preserves timed app locks + adult block.
+        // 4. The fallback turns power off and clears every blocking owner.
         crate::privileged_helper::reset_test_clear_tracking();
         let (off_snap, used_fallback) = turn_preelock_off_core(dir.path()).unwrap();
         assert!(used_fallback);
         assert!(off_snap.preferences.paused);
         let (unblocks, session_clears) = crate::privileged_helper::take_test_clear_tracking();
-        assert_eq!(unblocks, 0);
-        assert_eq!(session_clears, vec![(vec!["reddit.com".to_string()], true)]);
+        assert_eq!(unblocks, 1);
+        assert!(session_clears.is_empty());
+        assert!(!has_enforced_system_blocks_in_store(dir.path()));
     }
 
     #[test]

@@ -306,3 +306,96 @@ it('hides OS search, login, and notification-center noise from Screen Time list 
   // Daily total reflects only Spotify (30m), excluding the noise rows.
   expect(screen.getAllByText('30m').length).toBeGreaterThanOrEqual(2);
 });
+
+it('hides a row name from its menu for the selected date while keeping its time', async () => {
+  const today = localDayStart(new Date());
+  const previous = new Date(today);
+  previous.setDate(previous.getDate() - 1);
+  const yesterday = localDayStart(previous);
+  window.location.hash = '#/screen-time';
+  useAppStore.setState({
+    data: {
+      ...structuredClone(emptySnapshot),
+      preferences: { ...emptySnapshot.preferences },
+      screen_time_usage: [
+        {
+          day_ms: today,
+          kind: 'app',
+          target: 'com.example.muse',
+          name: 'Muse',
+          ms: 60 * 60_000,
+        },
+        {
+          day_ms: yesterday,
+          kind: 'app',
+          target: 'com.example.muse',
+          name: 'Muse',
+          ms: 30 * 60_000,
+        },
+      ],
+    },
+    loading: false,
+    error: null,
+    busy: false,
+  });
+  vi.mocked(api.execute).mockImplementation(async (action) => {
+    const current = useAppStore.getState().data;
+    if (action.type === 'update_preferences') {
+      return { ...current, preferences: action.preferences };
+    }
+    return current;
+  });
+  render(<App />);
+  const user = userEvent.setup();
+  await screen.findByText('Apps and websites');
+  // Muse is a productive app in the built-in mapping.
+  expect(screen.getByText('Muse')).toBeInTheDocument();
+  expect(
+    screen.getByRole('button', { name: 'Productive' }),
+  ).toBeInTheDocument();
+
+  // Nothing to hide sits on the page itself: the action lives in the
+  // menu that opens when the name is clicked.
+  expect(screen.queryByText('Remove name')).not.toBeInTheDocument();
+  expect(screen.queryByRole('menuitem')).not.toBeInTheDocument();
+  await user.click(screen.getByRole('button', { name: 'Muse' }));
+  await user.click(screen.getByRole('menuitem', { name: 'Hide name' }));
+  expect(api.execute).toHaveBeenCalledWith({
+    type: 'update_preferences',
+    preferences: expect.objectContaining({
+      screen_time_hidden_names: [`${today}|app|com.example.muse`],
+    }),
+  });
+  // The row stays, as Unknown / Others / placeholder icon, same time.
+  expect(await screen.findByText('Unknown')).toBeInTheDocument();
+  expect(screen.queryByText('Muse')).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('button', { name: 'Productive' }),
+  ).not.toBeInTheDocument();
+  const row = screen.getByText('Unknown').closest('.screen-time-row');
+  expect(row?.textContent).toContain('Others');
+  expect(row?.textContent).toContain('1h');
+  expect(row?.querySelector('.screen-time-icon-fallback')?.textContent).toBe(
+    '?',
+  );
+  expect(screen.getAllByText('1h').length).toBeGreaterThanOrEqual(2);
+
+  // Hiding is permanent: the hidden row opens no menu at all.
+  await user.click(screen.getByText('Unknown'));
+  expect(screen.queryByRole('menuitem')).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole('button', { name: 'Unknown' }),
+  ).not.toBeInTheDocument();
+
+  // Another date keeps the name: the removal is for today only.
+  if (new Date().getDay() === 0) {
+    await user.click(screen.getByRole('button', { name: 'Previous week' }));
+  }
+  await user.click(
+    screen.getByRole('button', { name: formatDayLabel(yesterday) }),
+  );
+  expect(await screen.findByText('Muse')).toBeInTheDocument();
+  expect(
+    screen.getByRole('button', { name: 'Productive' }),
+  ).toBeInTheDocument();
+});

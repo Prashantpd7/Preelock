@@ -30,6 +30,10 @@ export function ActiveSessionBanner() {
   const execute = useAppStore((s) => s.execute);
   const cancelErroredSession = useAppStore((s) => s.cancelErroredSession);
   const isEngineDown = useAppStore((s) => s.isEngineDown);
+  // While Preelock is off this banner dims and stops responding exactly
+  // like the sidebar and pages: nothing in the app stays highlighted or
+  // clickable until the user turns Preelock back on.
+  const isPaused = useAppStore((s) => Boolean(s.data?.preferences?.paused));
   const busy = useAppStore((s) => s.busy);
   const startingSession = useAppStore((s) => s.startingSession);
   const setStartingSession = useAppStore((s) => s.setStartingSession);
@@ -97,9 +101,10 @@ export function ActiveSessionBanner() {
     if (!startingSession) return null;
     return (
       <section
-        className="panel active-session-banner"
+        className={`panel active-session-banner${isPaused ? ' is-powered-off-dim' : ''}`}
         aria-live="polite"
         aria-label={`Starting session: ${startingSession.title}.`}
+        inert={isPaused ? true : undefined}
       >
         <p className="active-session-kicker">
           <span className="live-dot" aria-hidden="true" />
@@ -118,6 +123,14 @@ export function ActiveSessionBanner() {
       </section>
     );
   }
+  // While Preelock is off the engine stops the session clock (no time is
+  // credited), so the stored remaining time is the paused value. The
+  // projected deadline would otherwise keep counting down to zero; showing
+  // the stored value freezes the timer, and the engine re-arms the
+  // deadline from it when Preelock is turned back on.
+  const timerMs = isPaused
+    ? session.remaining_ms
+    : liveRemainingMs(session, nowMs);
   // Pomodoro break, if one is on: the kicker suffix stays, and the
   // break timer on the right replaces the old sentence — no long
   // text on this card anymore.
@@ -202,12 +215,17 @@ export function ActiveSessionBanner() {
   return (
     <>
       <section
-        className="panel active-session-banner clickable"
+        className={`panel active-session-banner${isPaused ? ' is-powered-off-dim' : ' clickable'}`}
         aria-live="polite"
-        aria-label={`Active session: ${session.title}. Activate for details.`}
+        aria-label={
+          isPaused
+            ? `Active session: ${session.title}.`
+            : `Active session: ${session.title}. Activate for details.`
+        }
         role="button"
         tabIndex={0}
-        onClick={openDetails}
+        inert={isPaused ? true : undefined}
+        onClick={isPaused ? undefined : openDetails}
         onKeyDown={(e) => {
           if (
             e.target !== e.currentTarget &&
@@ -235,7 +253,7 @@ export function ActiveSessionBanner() {
             <p className="active-session-timer">
               {inGrace
                 ? `Starts in ${graceRemainingSecs}s`
-                : countdown(liveRemainingMs(session, nowMs))}
+                : countdown(timerMs)}
             </p>
             {!breakInfo && (
               <p className="small muted">

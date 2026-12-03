@@ -379,6 +379,11 @@ nav a.active {
     opacity 0.25s ease,
     filter 0.25s ease;
 }
+.app-shell.preelock-powered-off .main-shell .is-powered-off-dim,
+.app-shell.preelock-powered-off .main-shell .main-pages-powered-off {
+  opacity: 1;
+  filter: none;
+}
 .main-shell {
   min-width: 0;
   flex: 1;
@@ -2788,10 +2793,42 @@ main > div > .session-list + .panel {
   min-width: 0;
   flex: 1;
 }
-.screen-time-name > strong {
+.screen-time-name > strong,
+.screen-time-name-button > strong {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Screen Time page: the row name is itself the trigger for the small
+   menu that offers "Hide name". It must keep the plain bold-name look,
+   so the global button style is reset; the menu it opens reuses the
+   category popup's backdrop, panel and option styles. Hiding a name
+   leaves the row, its time and its category slot (Others) in place. */
+.screen-time-name-wrap {
+  position: relative;
+  min-width: 0;
+}
+button.screen-time-name-button {
+  display: flex;
+  max-width: 100%;
+  min-width: 0;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.screen-time-name-button:hover {
+  filter: none;
+  text-decoration: underline;
+}
+button.screen-time-name-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .screen-time-row > strong:last-child {
   flex-shrink: 0;

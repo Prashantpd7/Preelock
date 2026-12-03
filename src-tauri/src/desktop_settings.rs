@@ -27,6 +27,14 @@ mod mac {
         fn preelock_sound(volume: f32);
         fn preelock_file_panel(save: i32, filename: *const c_char) -> *mut c_char;
         fn preelock_free(p: *mut c_char);
+        fn preelock_schedule_daily_reminder(
+            time: *const c_char,
+            days: *const c_char,
+            title: *const c_char,
+            body: *const c_char,
+            sound: i32,
+        ) -> i32;
+        fn preelock_cancel_daily_reminder();
     }
     fn text(p: *mut c_char) -> Result<String, String> {
         if p.is_null() {
@@ -142,6 +150,42 @@ mod mac {
         }
         unsafe { preelock_sound(volume.min(100) as f32 / 100.0) };
     }
+    /// True when reminders are delivered by the system instead of the engine
+    /// tick. A scheduled calendar notification fires at its time even with
+    /// Preelock closed, which an in-process tick can never do.
+    pub fn system_reminder_scheduling() -> bool {
+        true
+    }
+    /// Replace the system-scheduled daily focus reminder with one weekly
+    /// notification per selected day at `time` (`"HH:MM"`). Days use the
+    /// preference numbering (0 = Sunday). An empty day list removes it.
+    pub fn schedule_daily_reminder(time: &str, days: &[u32], sound: bool) {
+        let days = days
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let (Ok(time), Ok(days), Ok(title), Ok(body)) = (
+            CString::new(time),
+            CString::new(days),
+            CString::new("Time to focus"),
+            CString::new("Choose a task when you’re ready."),
+        ) else {
+            return;
+        };
+        unsafe {
+            preelock_schedule_daily_reminder(
+                time.as_ptr(),
+                days.as_ptr(),
+                title.as_ptr(),
+                body.as_ptr(),
+                i32::from(sound),
+            );
+        }
+    }
+    pub fn cancel_daily_reminder() {
+        unsafe { preelock_cancel_daily_reminder() }
+    }
     pub fn file(save: bool, name: &str) -> Result<String, String> {
         let name = CString::new(name).map_err(|e| e.to_string())?;
         text(unsafe { preelock_file_panel(i32::from(save), name.as_ptr()) })
@@ -179,6 +223,12 @@ mod other {
         Ok(())
     }
     pub fn sound(_: u32) {}
+    /// Other platforms keep the engine's in-app reminder.
+    pub fn system_reminder_scheduling() -> bool {
+        false
+    }
+    pub fn schedule_daily_reminder(_: &str, _: &[u32], _: bool) {}
+    pub fn cancel_daily_reminder() {}
     pub fn file(_: bool, _: &str) -> Result<String, String> {
         Err("File tools are available on Mac only.".into())
     }

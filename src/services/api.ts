@@ -71,7 +71,8 @@ export const api = {
       | 'privacy_settings'
       | 'accessibility_settings'
       | 'browser_download'
-      | 'browser',
+      | 'browser'
+      | 'website',
     browserId = '',
   ) => invoke<void>('open_setup', { target, browserId }),
   focusSetup: (browserId?: string) =>

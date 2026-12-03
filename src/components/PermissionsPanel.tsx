@@ -274,15 +274,7 @@ export function PermissionsPanel() {
               ? 'Blocks websites system-wide across all browsers via Windows hosts and firewall.'
               : 'Disabled: website blocking is enforced only in browsers with the extension.'
             : helperInstalled
-              ? `SelfControl-grade blocking active (hosts + PF firewall). Blocks across all browsers and VPNs.${
-                  systemBlockingStatus
-                    ? ` • Live system: ${
-                        systemBlockingStatus.clean
-                          ? 'Clean (0 blocks)'
-                          : `${systemBlockingStatus.hosts_entries} hosts, ${systemBlockingStatus.pf_rules} PF rules`
-                      }`
-                    : ''
-                }`
+              ? 'Blocking is on and works in all browsers.'
               : dnsConsent
                 ? 'Helper not installed. Falling back to local DNS proxy and user hosts.'
                 : 'Disabled: website blocking is enforced only in browsers with the extension.'

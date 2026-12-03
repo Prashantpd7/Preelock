@@ -403,6 +403,16 @@ pub fn can_notify() -> bool {
     true
 }
 
+/// Windows keeps the engine's in-app reminder: there is no OS-scheduled
+/// calendar notification here, so the engine tick still posts it.
+pub fn system_reminder_scheduling() -> bool {
+    false
+}
+
+pub fn schedule_daily_reminder(_time: &str, _days: &[u32], _sound: bool) {}
+
+pub fn cancel_daily_reminder() {}
+
 fn escape_toast_xml(value: &str) -> String {
     value
         .replace('&', "&amp;")

@@ -136,6 +136,38 @@ describe('engine-down banner', () => {
     );
   });
 
+  it('flips the on/off state on the click, before the backend answers', async () => {
+    const base = structuredClone(useAppStore.getState().data);
+    useAppStore.setState({
+      data: { ...base, preferences: { ...base.preferences, paused: false } },
+      busy: false,
+      error: null,
+    });
+    let release: (snapshot: typeof base) => void = () => undefined;
+    vi.spyOn(api, 'turnPreelockOff').mockImplementation(
+      () =>
+        new Promise<typeof base>((resolve) => {
+          release = resolve;
+        }),
+    );
+
+    const turningOff = useAppStore.getState().togglePower();
+    // The button and the app's locked state change at once, not seconds
+    // later when the engine has finished.
+    expect(useAppStore.getState().data.preferences.paused).toBe(true);
+
+    // The backend call itself is queued on a microtask; let it reach the mock
+    // before answering it.
+    await Promise.resolve();
+    await Promise.resolve();
+    release({
+      ...base,
+      preferences: { ...base.preferences, paused: true },
+    });
+    await expect(turningOff).resolves.toBe(true);
+    expect(useAppStore.getState().data.preferences.paused).toBe(true);
+  });
+
   it('does not flash engine-down banner or error toast during initial cold-start warmup', async () => {
     useAppStore.setState({
       loading: true,

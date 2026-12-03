@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type SyntheticEvent } from 'react';
 import { FirstRunPermissions } from '../components/PermissionsGuide';
 import { HelperReminderPrompt } from '../components/HelperReminderPrompt';
 import { AppNotice } from '../components/AppNotice';
@@ -61,6 +61,15 @@ export function AppLayout() {
   const [cancellingSession, setCancellingSession] = useState(false);
   const loading = useAppStore((s) => s.loading);
   const isPaused = useAppStore((s) => Boolean(s.data?.preferences?.paused));
+  const preventPoweredOffInteraction = (event: SyntheticEvent) => {
+    if (!isPaused) return;
+    const target = event.target;
+    if (target instanceof Element && target.closest('.power-button')) return;
+    // Native inert and pointer-event guards do not stop every accessibility
+    // action from dispatching an event to React handlers.
+    event.preventDefault();
+    event.stopPropagation();
+  };
   const sessions = useAppStore((s) => s.data.sessions);
   const hasActiveSession = !isPaused && Boolean(liveSession(sessions));
   const updater = useUpdater(hasActiveSession, !loading);
@@ -108,10 +117,22 @@ export function AppLayout() {
     window.scrollTo(0, 0);
   }, [activePath]);
   return (
-    <div className={`app-shell ${isPaused ? 'preelock-powered-off' : ''}`}>
+    <div
+      className={`app-shell ${isPaused ? 'preelock-powered-off' : ''}`}
+      onClickCapture={preventPoweredOffInteraction}
+      onContextMenuCapture={preventPoweredOffInteraction}
+      onChangeCapture={preventPoweredOffInteraction}
+      onDoubleClickCapture={preventPoweredOffInteraction}
+      onInputCapture={preventPoweredOffInteraction}
+      onKeyDownCapture={preventPoweredOffInteraction}
+      onMouseDownCapture={preventPoweredOffInteraction}
+      onPointerDownCapture={preventPoweredOffInteraction}
+      onPointerUpCapture={preventPoweredOffInteraction}
+      onSubmitCapture={preventPoweredOffInteraction}
+    >
       <aside
         className="sidebar"
-        inert={updater.isAppBlocked ? true : undefined}
+        inert={updater.isAppBlocked && !isPaused ? true : undefined}
       >
         <div className="sidebar-top">
           <NavLink
@@ -124,8 +145,7 @@ export function AppLayout() {
           </NavLink>
           <nav aria-label="Main navigation">
             {navigation.map(([to, label, Icon]) => {
-              const keepActive = to === '/settings';
-              const dimItem = isPaused && !keepActive;
+              const dimItem = isPaused;
               return (
                 <NavLink
                   key={to}
@@ -145,7 +165,8 @@ export function AppLayout() {
           {updater.showSidebarButton && updater.pendingUpdate && (
             <button
               type="button"
-              className="sidebar-update-button"
+              className={`sidebar-update-button${isPaused ? ' is-powered-off-dim' : ''}`}
+              inert={isPaused ? true : undefined}
               onClick={updater.openFromButton}
             >
               <ArrowUpCircle size={16} aria-hidden="true" />
@@ -165,8 +186,8 @@ export function AppLayout() {
         </div>
       </aside>
       <div
-        className="main-shell"
-        inert={updater.isAppBlocked ? true : undefined}
+        className={`main-shell${isPaused ? ' is-powered-off-dim' : ''}`}
+        inert={updater.isAppBlocked || isPaused ? true : undefined}
       >
         <main>
           <AppNotice />

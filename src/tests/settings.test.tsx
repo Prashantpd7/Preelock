@@ -154,17 +154,34 @@ it('saves real preferences with button choices and no dropdowns', async () => {
     screen.getByRole('switch', { name: 'Show timer in menu bar' }),
   ).toBeChecked();
   await user.click(screen.getByRole('button', { name: 'Light' }));
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({
-        theme: 'light',
-        menu_timer: true,
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({
+          theme: 'light',
+          menu_timer: true,
+        }),
       }),
-    }),
+    ),
   );
-  expect(await screen.findByText('Saved')).toBeInTheDocument();
+  await waitFor(() =>
+    expect(useAppStore.getState().data.preferences.theme).toBe('light'),
+  );
+  expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  // Every Settings page saves itself: there is no Save button to click.
+  for (const tab of [
+    'General',
+    'Focus',
+    'Alerts',
+    'Connections',
+    'Data & help',
+  ]) {
+    await user.click(screen.getByRole('button', { name: tab }));
+    expect(
+      screen.queryByRole('button', { name: 'Save changes' }),
+    ).not.toBeInTheDocument();
+  }
 });
 it('defaults the menu-bar timer and session sounds on', async () => {
   const user = userEvent.setup();
@@ -177,6 +194,9 @@ it('defaults the menu-bar timer and session sounds on', async () => {
   expect(preferenceDefaults.warning_minutes).toBe('2');
   render(<Settings />);
   await user.click(screen.getByRole('button', { name: 'Alerts' }));
+  expect(
+    screen.queryByText('Reminders come even when Preelock is closed.'),
+  ).not.toBeInTheDocument();
   expect(screen.queryByRole('switch', { name: 'Play a sound' })).toBeNull();
   const notifSound = screen.getByRole('button', {
     name: 'Notifications sound',
@@ -194,15 +214,22 @@ it('defaults the menu-bar timer and session sounds on', async () => {
   // Clicking a bell icon toggles its sound state and saves it.
   await user.click(notifSound);
   expect(notifSound).toHaveAttribute('aria-pressed', 'false');
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({
-        notifications_sound: false,
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({
+          notifications_sound: false,
+        }),
       }),
-    }),
+    ),
   );
+  await waitFor(() =>
+    expect(useAppStore.getState().data.preferences.notifications_sound).toBe(
+      false,
+    ),
+  );
+  expect(screen.queryByRole('status')).not.toBeInTheDocument();
 });
 it('shows block warnings as one minutes box with a short hint', async () => {
   const user = userEvent.setup();
@@ -232,12 +259,13 @@ it('saves a single block warning minute', async () => {
   });
   await user.clear(input);
   await user.type(input, '1');
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({ warning_minutes: '1' }),
-    }),
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({ warning_minutes: '1' }),
+      }),
+    ),
   );
 });
 it('treats an empty or zero block warning as no warning', async () => {
@@ -248,22 +276,25 @@ it('treats an empty or zero block warning as no warning', async () => {
     name: 'Block warning minutes',
   });
   await user.clear(input);
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({ warning_minutes: '' }),
-    }),
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({ warning_minutes: '' }),
+      }),
+    ),
   );
   // 0 means the same: no warning, so the box clears.
+  vi.mocked(api.execute).mockClear();
   await user.type(input, '0');
   expect((input as HTMLInputElement).value).toBe('');
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({ warning_minutes: '' }),
-    }),
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({ warning_minutes: '' }),
+      }),
+    ),
   );
 });
 it('shows a stored warning list as one minute and saves one number', async () => {
@@ -289,12 +320,13 @@ it('shows a stored warning list as one minute and saves one number', async () =>
   expect(input).toHaveValue(5);
   await user.clear(input);
   await user.type(input, '5');
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({ warning_minutes: '5' }),
-    }),
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({ warning_minutes: '5' }),
+      }),
+    ),
   );
 });
 it('keeps a cleared numeric setting empty until retyped and blocks saving it empty', async () => {
@@ -307,19 +339,20 @@ it('keeps a cleared numeric setting empty until retyped and blocks saving it emp
 
   await user.clear(input);
   expect(input).toHaveValue(null);
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+  // Clearing a number writes nothing; the last good value stays until retyped.
   expect(api.execute).not.toHaveBeenCalledWith(
     expect.objectContaining({ type: 'update_preferences' }),
   );
 
   await user.type(input, '0120');
   expect(input).toHaveValue(120);
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({ default_minutes: 120 }),
-    }),
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({ default_minutes: 120 }),
+      }),
+    ),
   );
 });
 it('keeps a saved off for the timer and sounds instead of the new defaults', async () => {

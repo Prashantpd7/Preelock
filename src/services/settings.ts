@@ -23,6 +23,7 @@ export const preferenceDefaults: Required<Preferences> = {
   grace_seconds: 60,
   saved_setups: [],
   category_overrides: {},
+  screen_time_hidden_names: [],
   paused: false,
   onboarding_completed: false,
 };

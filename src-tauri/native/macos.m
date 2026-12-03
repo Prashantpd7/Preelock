@@ -1343,6 +1343,102 @@ int preelock_notify_ctx_wait(const char *identifier, const char *kind,
                                  error_out, (size_t)(error_cap > 0 ? error_cap : 0));
 }
 
+// The daily focus reminder is handed to the system as a weekly calendar
+// trigger — one request per selected weekday — so Notification Center delivers
+// it at the set time even when Preelock is not running, and clicking it
+// activates (or launches) the app, because the request belongs to this bundle.
+//
+// The whole `preelock-reminder-` set is replaced on every change: the old
+// requests are read, removed and the new ones added inside the same reply
+// handler, so the XPC messages stay in order. An old time or an unselected day
+// can therefore never fire after the user edits the reminder, and turning the
+// reminder off leaves nothing scheduled.
+//
+// Returns 0 when scheduled (or removed), -1 for a bad time, -2 for a
+// non-bundled development build (no notification identity to schedule with).
+// An empty day list cancels every scheduled reminder.
+int preelock_schedule_daily_reminder(const char *time, const char *days,
+                                     const char *title, const char *body,
+                                     int sound) {
+    if (!vyIsBundledApp()) return -2;
+    @autoreleasepool {
+        NSArray<NSString *> *clock =
+            [[NSString stringWithUTF8String:time ? time : ""] componentsSeparatedByString:@":"];
+        if (clock.count != 2) return -1;
+        NSInteger hour = clock[0].integerValue;
+        NSInteger minute = clock[1].integerValue;
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return -1;
+        // Preference weekday numbering is 0 = Sunday; NSDateComponents.weekday
+        // is 1 = Sunday.
+        NSMutableArray<NSNumber *> *weekdays = [NSMutableArray array];
+        NSString *list = [NSString stringWithUTF8String:days ? days : ""];
+        for (NSString *piece in [list componentsSeparatedByString:@","]) {
+            NSString *trimmed = [piece stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (trimmed.length == 0) continue;
+            NSInteger day = trimmed.integerValue;
+            if (day < 0 || day > 6) continue;
+            NSNumber *weekday = @(day + 1);
+            if (![weekdays containsObject:weekday]) [weekdays addObject:weekday];
+        }
+        NSString *nsTitle = [NSString stringWithUTF8String:title ? title : "Time to focus"];
+        NSString *nsBody = [NSString stringWithUTF8String:body ? body : ""];
+        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+        [center getPendingNotificationRequestsWithCompletionHandler:^(NSArray<UNNotificationRequest *> *requests) {
+            NSMutableArray<NSString *> *stale = [NSMutableArray array];
+            for (UNNotificationRequest *request in requests) {
+                if ([request.identifier hasPrefix:@"preelock-reminder-"]) {
+                    [stale addObject:request.identifier];
+                }
+            }
+            if (stale.count > 0) {
+                [center removePendingNotificationRequestsWithIdentifiers:stale];
+            }
+            for (NSNumber *weekday in weekdays) {
+                UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+                content.title = nsTitle;
+                content.body = nsBody;
+                if (sound) content.sound = [UNNotificationSound defaultSound];
+                // Only the non-sensitive kind travels with the request (never
+                // the reminder text) so a cold-launch click is understood.
+                content.userInfo = @{ @"preelock_kind": @"reminder" };
+                content.threadIdentifier = @"com.preelock.desktop.notifications";
+                NSDateComponents *components = [NSDateComponents new];
+                components.weekday = weekday.integerValue;
+                components.hour = hour;
+                components.minute = minute;
+                UNCalendarNotificationTrigger *trigger =
+                    [UNCalendarNotificationTrigger triggerWithDateMatchingComponents:components repeats:YES];
+                NSString *identifier =
+                    [NSString stringWithFormat:@"preelock-reminder-%@", weekday];
+                UNNotificationRequest *request =
+                    [UNNotificationRequest requestWithIdentifier:identifier content:content trigger:trigger];
+                [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+                    if (error) {
+                        NSLog(@"Preelock reminder scheduling failed: %@", error.localizedDescription);
+                    }
+                }];
+            }
+        }];
+        return 0;
+    }
+}
+
+void preelock_cancel_daily_reminder(void) {
+    if (!vyIsBundledApp()) return;
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center getPendingNotificationRequestsWithCompletionHandler:^(NSArray<UNNotificationRequest *> *requests) {
+        NSMutableArray<NSString *> *stale = [NSMutableArray array];
+        for (UNNotificationRequest *request in requests) {
+            if ([request.identifier hasPrefix:@"preelock-reminder-"]) {
+                [stale addObject:request.identifier];
+            }
+        }
+        if (stale.count > 0) {
+            [center removePendingNotificationRequestsWithIdentifiers:stale];
+        }
+    }];
+}
+
 void preelock_sound(float volume) {
     if (volume <= 0.0f) return;
     dispatch_block_t play = ^{

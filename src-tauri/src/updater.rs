@@ -578,8 +578,11 @@ pub fn open_store_update() -> Result<(), String> {
             )
         };
         // ShellExecuteW returns a value greater than 32 on success.
-        if (result as isize) <= 32 {
-            return Err("Could not open the Microsoft Store page.".into());
+        if result as isize <= 32 {
+            return Err(format!(
+                "ShellExecuteW failed to open Microsoft Store URL (code {}).",
+                result as isize
+            ));
         }
         Ok(())
     }

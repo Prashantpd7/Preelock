@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { Settings } from '../pages/Settings';
@@ -90,15 +90,16 @@ it('shows block warnings and grace period in Alerts and saves them', async () =>
   expect(grace).toHaveValue(60);
   await user.clear(grace);
   await user.type(grace, '120');
-  await user.click(screen.getByRole('button', { name: 'Save changes' }));
-  expect(api.execute).toHaveBeenCalledWith(
-    expect.objectContaining({
-      type: 'update_preferences',
-      preferences: expect.objectContaining({
-        warning_minutes: '5',
-        grace_seconds: 120,
+  await waitFor(() =>
+    expect(api.execute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'update_preferences',
+        preferences: expect.objectContaining({
+          warning_minutes: '5',
+          grace_seconds: 120,
+        }),
       }),
-    }),
+    ),
   );
 });
 

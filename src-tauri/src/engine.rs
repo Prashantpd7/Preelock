@@ -26,6 +26,13 @@ pub struct Engine {
     /// far larger than the 1-second tick interval means ticks paused
     /// (sleep / long suspension); see `TICK_GAP_THRESHOLD_MS`.
     last_tick_wall_ms: Option<i64>,
+    /// What the system currently has scheduled for the daily focus
+    /// reminder (`None` = nothing scheduled). Compared on every tick so
+    /// the OS schedule follows the reminder setting, the time, the
+    /// repeat days, the notification toggles and the power state, and
+    /// is only re-registered when one of them changes. See
+    /// `Engine::sync_focus_reminder`.
+    reminder_schedule: Option<String>,
     checkpoint: u64,
     /// Continuous-ms time of the last allowance-usage flush (step
     /// 8): tick accrual is written to SQLite at most every 5 s, so
@@ -940,6 +947,7 @@ impl Engine {
             screen_time_anchor: now,
             wall: clock::now(),
             last_tick_wall_ms: Some(clock::now()),
+            reminder_schedule: None,
             checkpoint: now,
             allowance_checkpoint: now,
             bridge,
@@ -4093,9 +4101,48 @@ impl Engine {
     pub fn tick(&mut self) -> Result<(), String> {
         let result = self.tick_inner();
         if result.is_ok() && self.owns_engine_lock() {
+            self.sync_focus_reminder();
             self.evaluate_notifications();
         }
         result
+    }
+
+    /// Keep the OS-scheduled focus reminder in step with the preferences.
+    ///
+    /// A calendar notification repeats weekly in Notification Center, so it
+    /// arrives at the set time on the selected days even when Preelock is not
+    /// running — something the tick below can never do. The same rules as the
+    /// in-app reminder decide whether one should exist at all: the reminder
+    /// toggle, the master notifications toggle, and no live session. It is
+    /// removed while Preelock is off (paused) exactly as the in-app reminder
+    /// was suppressed then, and comes back when Preelock is turned on again.
+    /// `reminder_schedule` holds the applied state so a steady tick never
+    /// re-registers anything.
+    fn sync_focus_reminder(&mut self) {
+        if !crate::desktop_settings::system_reminder_scheduling() {
+            return;
+        }
+        let p = &self.data.preferences;
+        let wanted = p.reminder && p.notifications_enabled && !p.paused && !self.has_active();
+        let desired = wanted.then(|| {
+            format!(
+                "{}|{:?}|{}",
+                p.reminder_time, p.reminder_days, p.notifications_sound
+            )
+        });
+        if desired == self.reminder_schedule {
+            return;
+        }
+        if wanted {
+            crate::desktop_settings::schedule_daily_reminder(
+                &p.reminder_time,
+                &p.reminder_days,
+                p.notifications_sound,
+            );
+        } else {
+            crate::desktop_settings::cancel_daily_reminder();
+        }
+        self.reminder_schedule = desired;
     }
 
     fn evaluate_notifications(&mut self) {
@@ -4214,6 +4261,12 @@ impl Engine {
     }
 
     fn evaluate_daily_reminders(&mut self) {
+        // On macOS the reminder is delivered by the system (see
+        // `sync_focus_reminder`), so posting it here too would double it
+        // whenever the app happens to be open.
+        if crate::desktop_settings::system_reminder_scheduling() {
+            return;
+        }
         let p = self.data.preferences.clone();
         if self.is_paused() || !p.reminder || !p.notifications_enabled || self.has_active() {
             return;

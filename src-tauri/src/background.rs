@@ -976,10 +976,26 @@ fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
     let client = crate::ipc::IpcClient::new(data_dir);
     // Fast path: if already alive and pingable, reset circuit breaker and return immediately.
     if client.ping().is_ok() {
-        if let Ok(mut guard) = SPAWN_GUARD.lock() {
-            guard.consecutive_failed_spawns = 0;
+        // Dev only: a rebuild rewrites the binary at the same path, and a
+        // stale engine silently drops every field or action it predates
+        // (Screen Time hidden names, for one), so saving looks like it
+        // worked and nothing changes. Replace it instead of attaching.
+        let stale_dev_engine = std::env::current_exe().ok().is_some_and(|exe| {
+            let path = exe.to_string_lossy().to_lowercase().replace('/', "\\");
+            let development =
+                path.contains("\\target\\debug\\") || path.contains("\\target\\release\\");
+            development
+                && read_background_meta(data_dir)
+                    .is_some_and(|m| background_binary_mismatch(&m, &exe))
+        });
+        if !stale_dev_engine {
+            if let Ok(mut guard) = SPAWN_GUARD.lock() {
+                guard.consecutive_failed_spawns = 0;
+            }
+            return Ok(());
         }
-        return Ok(());
+        log::info!("Development binary replacing stale background engine.");
+        stop_stale_background(data_dir);
     }
 
     // Process-wide lock: only ONE thread can evaluate, check, or spawn at a time.

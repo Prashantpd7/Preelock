@@ -86,6 +86,17 @@ function engineDownMessage(msg: string) {
 // full 20 s timeout; a 1 s poll interval would otherwise queue dozens of
 // doomed requests and delay recovery.
 let pollInFlight = false;
+/** The on/off state the user just chose, while the backend applies it. An
+ *  engine snapshot that started before the click can still describe the old
+ *  state, and it must never undo the flip the user already saw. */
+let powerOverride: boolean | null = null;
+/** The newest power click: an older click that finishes late must not clear
+ *  or revert what a newer click set. */
+let powerRequest = 0;
+
+function withPaused(snapshot: Snapshot, paused: boolean): Snapshot {
+  return { ...snapshot, preferences: { ...snapshot.preferences, paused } };
+}
 let consecutiveStartupWaits = 0;
 
 function startupGraceMessage(msg: string) {
@@ -171,7 +182,8 @@ export const useAppStore = create<Store>((set, get) => ({
         consecutiveStartupWaits = 0;
         if (snap) {
           set((state) => ({
-            data: snap,
+            data:
+              powerOverride === null ? snap : withPaused(snap, powerOverride),
             ...(guards ? { securityGuards: guards } : {}),
             integrityStatus: syncIntegrityFromGuards(
               guards,
@@ -241,35 +253,53 @@ export const useAppStore = create<Store>((set, get) => ({
   },
   togglePower: async () => {
     const currentlyPaused = Boolean(get().data?.preferences?.paused);
-    if (currentlyPaused) {
-      return get().execute({ type: 'toggle_power' });
-    }
-    set({ busy: true, error: null });
-    return queue(async () => {
-      try {
-        const snap = await api.turnPreelockOff();
-        const guards = await fetchSecurityGuards(false);
-        if (snap) {
-          set({
-            data: snap,
-            ...(guards ? { securityGuards: guards } : {}),
-            loading: false,
-            isEngineDown: false,
-          });
-        }
-        return true;
-      } catch (error) {
-        const msg = message(error);
-        const engineDown = engineDownMessage(msg);
-        set((state) => ({
-          isEngineDown: engineDown || state.isEngineDown,
-          error: msg,
-        }));
-        return false;
-      } finally {
-        set({ busy: false });
+    const target = !currentlyPaused;
+    const request = (powerRequest += 1);
+    // React on the click, not when the engine answers: stopping (or
+    // restoring) blocking takes seconds, and the button plus the app's
+    // locked/unlocked state must change at once. The snapshot the backend
+    // returns confirms this below, and a failure puts the old state back.
+    powerOverride = target;
+    set((state) => ({ data: withPaused(state.data, target), error: null }));
+    let ok: boolean;
+    try {
+      if (currentlyPaused) {
+        ok = await get().execute({ type: 'toggle_power' });
+      } else {
+        set({ busy: true });
+        ok = await queue(async () => {
+          try {
+            const snap = await api.turnPreelockOff();
+            const guards = await fetchSecurityGuards(false);
+            if (snap) {
+              set({
+                data: withPaused(snap, true),
+                ...(guards ? { securityGuards: guards } : {}),
+                loading: false,
+                isEngineDown: false,
+              });
+            }
+            return true;
+          } catch (error) {
+            const msg = message(error);
+            const engineDown = engineDownMessage(msg);
+            set((state) => ({
+              isEngineDown: engineDown || state.isEngineDown,
+              error: msg,
+            }));
+            return false;
+          } finally {
+            set({ busy: false });
+          }
+        });
       }
-    });
+    } finally {
+      if (powerRequest === request) powerOverride = null;
+    }
+    if (!ok && powerRequest === request) {
+      set((state) => ({ data: withPaused(state.data, currentlyPaused) }));
+    }
+    return ok;
   },
   execute: async (action) => {
     if (get().busy) return false;
