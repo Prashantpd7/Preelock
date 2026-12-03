@@ -2574,7 +2574,9 @@ mod tests {
         let (engine, mut supervisor) = handle.join().unwrap();
         drop(server);
 
-        let t0 = crate::clock::continuous_ms();
+        let t0 = supervisor
+            .ui_missing_since
+            .expect("UI exit should start the relaunch timer");
         assert!(!supervisor.evaluate(t0, engine.has_active(), false, false));
         assert!(supervisor.evaluate(t0 + 500, engine.has_active(), false, false));
 
