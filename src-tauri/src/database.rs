@@ -4,29 +4,104 @@ use serde::de::DeserializeOwned;
 use std::path::Path;
 
 pub struct Database(Connection);
+
+/// Whether an error means the database file (or its WAL) is damaged on disk,
+/// as opposed to being busy, locked or out of space. Only damage may be
+/// quarantined: a transient error must never cost the user their data.
+fn is_corruption_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("malformed")
+        || message.contains("not a database")
+        || message.contains("corrupt")
+        || message.contains("integrity check failed")
+}
+
 impl Database {
+    /// Open (and migrate) the database.
+    ///
+    /// A database or WAL damaged on disk is quarantined and rebuilt instead of
+    /// leaving the engine permanently failed (every later commit then reported
+    /// "Restrictions released after a storage error"). The live file plus its
+    /// `-wal`/`-shm` are copied into a `recovery-<timestamp>` folder next to it,
+    /// the damaged WAL is dropped and the file reopened: in practice the main
+    /// file is intact and only the un-checkpointed WAL cannot be read, so every
+    /// already-checkpointed row survives. If the main file is still unreadable
+    /// it is moved aside and a fresh database is created.
     pub fn open(path: &Path) -> Result<Self, String> {
+        match Self::open_strict(path) {
+            Ok(db) => Ok(db),
+            Err(error) if is_corruption_error(&error) => {
+                Self::recover_damaged_database(path, &error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn recover_damaged_database(path: &Path, error: &str) -> Result<Self, String> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("preelock.sqlite")
+            .to_string();
+        let quarantine = path.with_file_name(format!("recovery-{ts}"));
+        std::fs::create_dir_all(&quarantine).map_err(|e| e.to_string())?;
+        for suffix in ["", "-wal", "-shm"] {
+            let from = path.with_file_name(format!("{name}{suffix}"));
+            if from.exists() {
+                std::fs::copy(&from, quarantine.join(format!("{name}{suffix}")))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        log::warn!(
+            "Preelock database {} is damaged ({}); a copy was preserved in {}",
+            path.display(),
+            error,
+            quarantine.display()
+        );
+
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(path.with_file_name(format!("{name}{suffix}")));
+        }
+        match Self::open_strict(path) {
+            Ok(db) => Ok(db),
+            Err(wal_error) if is_corruption_error(&wal_error) => {
+                // Still unreadable: keep the file as evidence and start over.
+                std::fs::rename(path, quarantine.join(format!("{name}.damaged")))
+                    .map_err(|e| e.to_string())?;
+                let db = Self::open_strict(path)?;
+                log::error!(
+                    "Preelock database could not be recovered ({}); a new database was created and the damaged file kept in {}",
+                    wal_error,
+                    quarantine.display()
+                );
+                Ok(db)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn open_strict(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(|e| e.to_string())?;
 
-        // Integrity check on open: if corrupt, preserve database file for forensics.
-        let check_res: Result<String, _> =
-            conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0));
-        if let Ok(ref status) = check_res {
-            if status != "ok" {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let corrupt_path = path.with_extension(format!("corrupt.{ts}.sqlite"));
-                let _ = std::fs::copy(path, &corrupt_path);
-                return Err(format!(
-                    "Database integrity check failed: {status}. Preserved backup at {corrupt_path:?}"
-                ));
+        // Integrity check on open. Damage is returned to `open`, which
+        // quarantines the file; a transient failure such as "database is
+        // locked" is left to the next statement, which surfaces it as-is.
+        match conn.query_row::<String, _, _>("PRAGMA quick_check(1)", [], |r| r.get(0)) {
+            Ok(status) if status != "ok" => {
+                return Err(format!("Database integrity check failed: {status}"));
             }
+            Err(error) if is_corruption_error(&error.to_string()) => {
+                return Err(format!("Database integrity check failed: {error}"));
+            }
+            _ => {}
         }
 
         let version: u32 = conn
@@ -911,26 +986,53 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_database_is_detected_and_safely_backed_up() {
+    fn corrupt_database_is_quarantined_and_rebuilt() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("corrupted.sqlite");
 
         // Write non-sqlite garbage to simulate header/page corruption
-        std::fs::write(
-            &path,
-            b"SQLite format 3\0corrupted_page_data_bytes_here_1234567890",
-        )
-        .unwrap();
+        let garbage = b"SQLite format 3\0corrupted_page_data_bytes_here_1234567890";
+        std::fs::write(&path, garbage).unwrap();
 
-        let res = Database::open(&path);
-        assert!(res.is_err());
-        let err = res.err().unwrap();
-        // It must either fail quick_check or return an integrity/parse error without panicking
+        // A damaged file must not leave the engine permanently failed: the
+        // bytes are preserved and a usable database takes the file's place.
+        let db = Database::open(&path).expect("damaged database must be quarantined");
+        assert!(db.load().unwrap().sessions.is_empty());
+        drop(db);
+
+        let recovery: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("recovery-"))
+            .collect();
+        assert_eq!(recovery.len(), 1, "a quarantine folder must be created");
+        let preserved: Vec<_> = std::fs::read_dir(recovery[0].path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
         assert!(
-            err.contains("integrity")
-                || err.contains("corrupt")
-                || err.contains("malformed")
-                || err.contains("file is not a database")
+            preserved.iter().any(|entry| std::fs::read(entry.path())
+                .map(|bytes| bytes == garbage)
+                .unwrap_or(false)),
+            "the damaged bytes must be preserved"
+        );
+    }
+
+    #[test]
+    fn healthy_database_is_not_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("healthy.sqlite");
+        drop(Database::open(&path).unwrap());
+        drop(Database::open(&path).unwrap());
+
+        let quarantines = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("recovery-"))
+            .count();
+        assert_eq!(
+            quarantines, 0,
+            "a healthy database must never be quarantined"
         );
     }
 
