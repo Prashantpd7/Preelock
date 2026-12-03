@@ -329,9 +329,7 @@ export function Settings({
                 <Toggle
                   label="Open at login"
                   checked={info.login_user_pref ?? false}
-                  onChange={(v) =>
-                    void run({ type: 'login', enabled: v })
-                  }
+                  onChange={(v) => void run({ type: 'login', enabled: v })}
                   disabled={disabled || info.login_user_pref === undefined}
                 />
               </SettingRow>
