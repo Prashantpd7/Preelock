@@ -398,6 +398,21 @@ fn record_blocked_app_page(
         at_ms: now,
     });
 }
+/// The effective website policy mode of a focus config. Shared by the
+/// extension-policy publisher and the OS-enforcement gate so the two can
+/// never disagree about whether a session is a blocklist or an allowlist.
+fn policy_mode_of(focus: &FocusConfig) -> &'static str {
+    match &focus.website_blocking {
+        WebsiteBlocking::Blocklist => "blocklist",
+        WebsiteBlocking::Allowlist => "allowlist",
+        WebsiteBlocking::None => "none",
+        WebsiteBlocking::Auto => match &focus.mode {
+            Mode::Standard => "blocklist",
+            _ => "allowlist",
+        },
+    }
+}
+
 /// Computes the native OS-level domain blocklist (and allowlist distraction blocks) for a session.
 /// When a session configures YouTube blocking rules (channel blocks, study mode, entertainment block,
 /// or watch-later playlist only):
@@ -2224,15 +2239,7 @@ impl Engine {
                 .iter()
                 .any(|rule| crate::focus::rule_matches(rule, &domain, ""));
         }
-        let policy_mode = match &s.focus.website_blocking {
-            WebsiteBlocking::Blocklist => "blocklist",
-            WebsiteBlocking::Allowlist => "allowlist",
-            WebsiteBlocking::None => "none",
-            WebsiteBlocking::Auto => match &s.focus.mode {
-                Mode::Standard => "blocklist",
-                _ => "allowlist",
-            },
-        };
+        let policy_mode = policy_mode_of(&s.focus);
         if policy_mode == "none" {
             return false;
         }
@@ -3723,11 +3730,38 @@ impl Engine {
         }
         Ok(true)
     }
+    /// Turns one foreground sample into this tick's Screen Time sample.
+    ///
+    /// Windows: the foreground window can be momentarily unavailable or owned
+    /// by a protected process (the desktop right after a force-quit, the
+    /// secure desktop, or an elevated window). That is a missed Screen Time
+    /// sample, not an engine failure: propagating it fails `tick()`, which
+    /// disables force-quit relaunch supervision for as long as the condition
+    /// lasts. `None` skips the interval, which can never credit time or lift
+    /// a block — nothing is sampled, so nothing is recorded.
+    /// Every other platform keeps the existing fail-the-tick behavior.
+    fn foreground_sample_for_tick(
+        sampled: Result<crate::platform::Sample, String>,
+    ) -> Result<Option<crate::platform::Sample>, String> {
+        match sampled {
+            Ok(sample) => Ok(Some(sample)),
+            #[cfg(target_os = "windows")]
+            Err(error) => {
+                log::warn!("Screen Time sample unavailable; skipping this interval: {error}");
+                Ok(None)
+            }
+            #[cfg(not(target_os = "windows"))]
+            Err(error) => Err(error),
+        }
+    }
+
     fn sample_screen_time(&mut self, now: i64, delta: u64) -> Result<(), String> {
         if delta == 0 || delta > 5000 || !self.native {
             return Ok(());
         }
-        let sample = platform::sample()?;
+        let Some(sample) = Self::foreground_sample_for_tick(platform::sample())? else {
+            return Ok(());
+        };
         // Site attribution is scoped to the connected browser that
         // matches the foreground app, so another paired browser's report
         // can never be credited to this interval. The allowance accrual
@@ -4210,6 +4244,44 @@ impl Engine {
             }
         }
     }
+    /// Step 11 fail-closed gate: is the OS layer (hosts file, and PF on
+    /// macOS) actually enforcing THIS session's website rules?
+    ///
+    /// macOS keeps its existing behaviour: PF plus the hosts file enforce
+    /// both modes there, so a missing extension is never a bypass and the
+    /// browser is not blocked. Windows enforces a blocklist through the
+    /// hosts file and firewall only; an allowlist has no OS layer there,
+    /// so the fail-closed browser block must stay for it.
+    ///
+    /// A blocklist counts only once its blocks read back as applied
+    /// (`verify_session_blocks`): a failed hosts write, or a user who
+    /// disabled system blocking, leaves the session unenforced and the
+    /// anti-bypass block stays. Tests exercise Windows semantics on every
+    /// host OS, matching the old `!cfg!(test)` convention.
+    fn os_enforces_session_websites(&self, s: &crate::models::Session) -> bool {
+        if !cfg!(test) && cfg!(target_os = "macos") {
+            return true;
+        }
+        if !(cfg!(test) || cfg!(target_os = "windows")) {
+            return false;
+        }
+        if policy_mode_of(&s.focus) != "blocklist" {
+            return false;
+        }
+        // Only the session's own blocked host rules can be verified, and
+        // an empty set proves nothing: no enforcement, so no suppression.
+        let expected: Vec<String> = s
+            .focus
+            .website_host_rules()
+            .iter()
+            .filter_map(|rule| {
+                let domain = crate::dns_proxy::normalize_domain(rule);
+                (!domain.is_empty()).then_some(domain)
+            })
+            .collect();
+        !expected.is_empty() && crate::privileged_helper::verify_session_blocks(&expected).is_ok()
+    }
+
     fn tick_inner(&mut self) -> Result<(), String> {
         // M1: only the engine holding the cross-process lock may tick.
         // An observer reloads the snapshot so the UI keeps showing the
@@ -4515,9 +4587,13 @@ impl Engine {
         if applied_now {
             s.policy_applied = true;
         }
-        let native_dns_active = !cfg!(test) && cfg!(target_os = "macos");
+        // The browser is blocked only when NO OS layer is enforcing this
+        // session's website rules. `os_enforces_session_websites` replaces
+        // the old compile-target check, which suppressed the block on
+        // macOS alone and so blocked the whole browser for every Windows
+        // blocklist session whose extension never connected — even though
+        // the hosts file was already enforcing that blocklist.
         let fail_closed = !s.extension_bypassed
-            && !native_dns_active
             && !s.focus.browser_app.is_empty()
             && matches!(
                 crate::tamper::classify_browser(
@@ -4528,7 +4604,8 @@ impl Engine {
                     s.policy_applied,
                 ),
                 crate::tamper::BrowserEnforcement::FailClosed
-            );
+            )
+            && !self.os_enforces_session_websites(s);
         if fail_closed != s.browser_fail_closed {
             s.browser_fail_closed = fail_closed;
             s.report.event(
@@ -5322,6 +5399,20 @@ mod tests {
     use super::*;
     use crate::focus::FocusConfig;
 
+    #[test]
+    fn foreground_sample_failure_never_fails_the_tick() {
+        // A force-quit leaves the foreground window unavailable on Windows
+        // (a protected process or no window at all). The tick must keep
+        // running so the supervisor still relaunches the GUI; only the
+        // Screen Time interval is skipped. macOS keeps failing the tick.
+        let outcome = Engine::foreground_sample_for_tick(Err(
+            "Foreground application is unavailable or protected.".into(),
+        ));
+        #[cfg(target_os = "windows")]
+        assert!(matches!(outcome, Ok(None)));
+        #[cfg(not(target_os = "windows"))]
+        assert!(outcome.is_err());
+    }
     #[test]
     fn test_compute_session_native_domains_youtube_handling() {
         // 1. Blocklist mode, session has YouTube rules, browser extension connected:
@@ -7257,7 +7348,10 @@ mod tests {
             .iter()
             .any(|ev| ev.kind == "extension_removed"));
 
-        // Never applied: a Running session with no extension history.
+        // Never applied, but the session is a blocklist that the OS layer
+        // already enforces (the harness's read-back succeeds, as a
+        // hosts-file blocklist does on Windows): the browser must NOT be
+        // blocked. Withholding the extension cannot bypass a hosts file.
         let dir2 = tempfile::tempdir().unwrap();
         let (mut e, id) = network_engine(dir2.path());
         e.execute(Action::StartSession { id: id.clone() }).unwrap();
@@ -7265,6 +7359,18 @@ mod tests {
         assert!(!e.data.sessions[0].policy_applied);
         e.tick().unwrap();
         assert_eq!(e.data.sessions[0].status, Status::Running);
+        assert!(!e.data.sessions[0].browser_fail_closed);
+        assert!(!e.data.sessions[0]
+            .report
+            .events
+            .iter()
+            .any(|ev| ev.kind == "extension_removed"));
+        // ...but when the OS blocks are NOT in force (a failed hosts write,
+        // or system blocking disabled) the anti-bypass block must still
+        // land: never connecting the extension cannot be a bypass.
+        crate::privileged_helper::set_test_block_failures(4);
+        e.tick().unwrap();
+        crate::privileged_helper::set_test_block_failures(0);
         assert!(e.data.sessions[0].browser_fail_closed);
         assert!(e.data.sessions[0]
             .report
@@ -7284,6 +7390,51 @@ mod tests {
             .events
             .iter()
             .any(|ev| ev.kind == "extension_connected"));
+    }
+
+    #[test]
+    fn blocklist_session_without_extension_does_not_fail_close() {
+        // Regression: "Block distracting websites" with a single site and
+        // no browser extension must leave the browser usable on Windows;
+        // the hosts file enforces a blocklist there.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut e, id) = network_engine(dir.path());
+        e.data.sessions[0].focus.website_blocking = WebsiteBlocking::Blocklist;
+        e.data.sessions[0].focus.domains = vec!["facebook.com".into()];
+        e.execute(Action::StartSession { id }).unwrap();
+        e.data.sessions[0].status = Status::Running;
+        // The extension is present but never applied this session.
+        assert!(!e.data.sessions[0].policy_applied);
+        e.tick().unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Running);
+        assert!(!e.data.sessions[0].browser_fail_closed);
+        assert!(!e.data.sessions[0]
+            .report
+            .events
+            .iter()
+            .any(|ev| ev.kind == "extension_removed"));
+    }
+
+    #[test]
+    fn allowlist_session_without_extension_still_fails_closed() {
+        // The anti-bypass protection an allowlist still needs: Windows has
+        // no OS layer for an allowlist, so the browser stays blocked until
+        // the extension applies the policy.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut e, id) = network_engine(dir.path());
+        e.data.sessions[0].focus.website_blocking = WebsiteBlocking::Allowlist;
+        e.data.sessions[0].focus.domains = vec!["github.com".into()];
+        e.execute(Action::StartSession { id }).unwrap();
+        e.data.sessions[0].status = Status::Running;
+        assert!(!e.data.sessions[0].policy_applied);
+        e.tick().unwrap();
+        assert_eq!(e.data.sessions[0].status, Status::Running);
+        assert!(e.data.sessions[0].browser_fail_closed);
+        assert!(e.data.sessions[0]
+            .report
+            .events
+            .iter()
+            .any(|ev| ev.kind == "extension_removed"));
     }
 
     #[test]

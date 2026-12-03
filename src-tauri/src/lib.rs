@@ -293,8 +293,17 @@ fn sync_login_for_sessions(app: &tauri::AppHandle) {
         if let Err(e) = desktop_settings::login(true) {
             log::warn!("Could not enable open-at-login: {e}");
         }
-    } else if let Err(e) = desktop_settings::login(false) {
-        log::warn!("Could not disable open-at-login: {e}");
+    } else {
+        if let Err(e) = desktop_settings::login(false) {
+            log::warn!("Could not disable open-at-login: {e}");
+        }
+        // The supervisor is not the open-at-login preference above: it must
+        // stay registered even with no session, because it is what reopens the
+        // GUI and resumes an active session when the user signs back in after
+        // a restart or shutdown. It opens no window unless a session is live.
+        if let Err(e) = crate::platform::ensure_background_login() {
+            log::warn!("Could not keep the background supervisor registered at sign-in: {e}");
+        }
     }
 }
 #[tauri::command]

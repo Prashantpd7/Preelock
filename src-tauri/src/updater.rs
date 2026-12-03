@@ -556,12 +556,31 @@ pub fn notify_update_available(app: tauri::AppHandle, version: String) {
 pub fn open_store_update() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer.exe")
-            .arg(STORE_UPDATE_URL)
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        // `explorer.exe ms-windows-store://...` ignores the URL and opens
+        // a File Explorer window instead. Handing the link to the shell
+        // with ShellExecuteW lets Windows resolve the `ms-windows-store:`
+        // protocol to the Microsoft Store app.
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let operation: Vec<u16> = "open\0".encode_utf16().collect();
+        let url: Vec<u16> = STORE_UPDATE_URL
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                url.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW returns a value greater than 32 on success.
+        if (result as isize) <= 32 {
+            return Err("Could not open the Microsoft Store page.".into());
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]

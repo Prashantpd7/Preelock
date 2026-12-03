@@ -936,6 +936,42 @@ fn spawn_windows_with_breakaway_fallback(
     }
 }
 
+/// Start the `--background` supervisor so it is NOT a child of the GUI.
+///
+/// Task Manager's End Task terminates the GUI's whole process tree, so a
+/// supervisor spawned directly from the GUI died with the window it exists to
+/// reopen: the force-quit left nothing running to relaunch the GUI, and the
+/// session's supervision was gone with it. macOS never had this problem
+/// because launchd, not the GUI, owns the LaunchAgent. The scheduled task that
+/// would have detached it on Windows is refused with "Access is denied" for a
+/// normal (non-admin) user on some machines, so every installed run fell back
+/// to a child process.
+///
+/// `cmd /C start` is a launch intermediary that exits immediately: only
+/// `cmd.exe` is parented to the GUI, and once it is gone the supervisor is
+/// outside the GUI's tree, where a force-quit cannot reach it.
+#[cfg(target_os = "windows")]
+fn spawn_windows_detached_background(exe: &Path) -> std::io::Result<()> {
+    // `start` consumes the first quoted argument as the window title, hence
+    // the empty "". `/B` keeps a console from opening for the supervisor.
+    spawn_windows_with_breakaway_fallback(
+        || {
+            let mut command = Command::new("cmd.exe");
+            command
+                .args(["/C", "start", "", "/B"])
+                .arg(exe)
+                .arg(ARG)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            command
+        },
+        windows_bg_creation_flags(true),
+        windows_bg_creation_flags(false),
+    )
+    .map(|_| ())
+}
+
 fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
     let client = crate::ipc::IpcClient::new(data_dir);
     // Fast path: if already alive and pingable, reset circuit breaker and return immediately.
@@ -1091,20 +1127,8 @@ fn ensure_running_inner(data_dir: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        spawn_windows_with_breakaway_fallback(
-            || {
-                let mut command = Command::new(&exe);
-                command
-                    .arg(ARG)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                command
-            },
-            windows_bg_creation_flags(true),
-            windows_bg_creation_flags(false),
-        )
-        .map_err(|e| format!("Could not start background engine: {e}"))?;
+        spawn_windows_detached_background(&exe)
+            .map_err(|e| format!("Could not start background engine: {e}"))?;
     }
 
     // Wait for the spawned engine to initialize and answer ping (up to 10.0s)

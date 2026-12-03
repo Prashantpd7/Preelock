@@ -309,6 +309,33 @@ pub fn login(on: bool) -> Result<(), String> {
         }
     }
 }
+/// Keep the background supervisor registered to start at sign-in.
+///
+/// `login` follows the open-at-login preference, which is session/schedule
+/// conditional and removes both Run values when it is off. The supervisor is
+/// not that preference: it is the process that reopens the GUI and resumes an
+/// active session after a restart or shutdown, and macOS gets it
+/// unconditionally from its launchd LaunchAgent. It opens no window on its
+/// own; only a healthy active session makes it reopen the GUI.
+pub fn register_background_login() -> Result<(), String> {
+    if is_packaged() {
+        return enable_background_startup();
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = exe.to_string_lossy().to_lowercase().replace('/', "\\");
+    // Same dev-binary carve-out as `login`: never register a build.
+    if path.contains("\\target\\debug\\") || path.contains("\\target\\release\\") {
+        return Ok(());
+    }
+    let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(RUN)
+        .map_err(|e| e.to_string())?;
+    key.set_value(
+        "Preelock Background",
+        &format!("\"{}\" --background", exe.display()),
+    )
+    .map_err(|e| e.to_string())
+}
 pub fn permission() -> bool {
     info().is_ok_and(|i| i["notifications"] == 2)
 }

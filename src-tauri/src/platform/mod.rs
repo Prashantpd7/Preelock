@@ -218,6 +218,17 @@ pub fn packaged() -> bool {
 pub fn enable_background_startup() -> Result<(), String> {
     settings_windows::enable_background_startup()
 }
+/// Keep the background supervisor registered to start at sign-in, independent
+/// of the session-conditional open-at-login preference. macOS needs nothing
+/// here: its LaunchAgent is already registered by `register_startup`.
+#[cfg(target_os = "windows")]
+pub fn ensure_background_login() -> Result<(), String> {
+    settings_windows::register_background_login()
+}
+#[cfg(not(target_os = "windows"))]
+pub fn ensure_background_login() -> Result<(), String> {
+    Ok(())
+}
 #[cfg(not(target_os = "windows"))]
 pub fn enable_background_startup() -> Result<(), String> {
     Ok(())
